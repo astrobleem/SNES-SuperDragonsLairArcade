@@ -80,6 +80,7 @@ core.input.reset:
   rep #$31
   jsr core.input.resetMask
   stz.w inputDevice.trigger,x
+  stz.w GLOBAL.pendingTrigger
   stz.w inputDevice.old,x
   stz.w inputDevice.press,x
   plp
@@ -124,9 +125,19 @@ CheckJoypadSinglePlayer:
 	  bit #HVBJOY_AUTO_JOY_STATUS
 	  bne CheckJoypadSinglePlayer
 
-	ldx #INPUT.DEVICE.ID.0
-	jsr _checkInputDevice
-	rts
+  ; An object tick can span multiple vblanks. Collect new presses until
+  ; the next tick without changing the snapshot seen by events in this one.
+  rep #$30
+  lda.w inputDevice.trigger
+  pha
+  ldx #INPUT.DEVICE.ID.0
+  jsr _checkInputDevice
+  lda.w inputDevice.trigger
+  ora.w GLOBAL.pendingTrigger
+  sta.w GLOBAL.pendingTrigger
+  pla
+  sta.w inputDevice.trigger
+  rts
 
 _checkInputDevice:
 	rep #$30

@@ -31,7 +31,7 @@ This is a faithful recreation of the 1983 arcade classic — the legendary laser
 - Script system for cooperative game flow scheduling
 
 ### Dragon's Lair Arcade
-- **516 chapters across 29 scenes** covering the complete Dragon's Lair arcade game
+- **518 chapter definitions** including alternate rooms and reversed scenes
 - **3 game modes** — Arcade Mode (13 randomized scenes + dragon finale), Boss Rush (5 boss encounters on loop), Oops, All Traps! (7 environmental hazard scenes on loop)
 - **Randomized scene order** — each playthrough shuffles scenes so no two runs are the same
 - **Full menu system** — Arcade Mode, Boss Rush, Oops All Traps!, Options (High Scores, Sound Test, Scene Select)
@@ -44,8 +44,8 @@ This is a faithful recreation of the 1983 arcade classic — the legendary laser
 ## What You Get
 
 - **All 29 scenes fully playable** across 3 game modes with randomized scene order per playthrough
-- **28/28 automated scene tests passing** — every gameplay scene verified beatable with correct inputs
-- **Tested and working on real NTSC SNES hardware** with SD2SNES / FXPAK Pro
+- **Playback tests** — [run the prompt, frame and storage checks](BUILD.md#playback-checks) with synthetic media
+- **Hardware target** — NTSC SNES with SD2SNES / FXPAK Pro
 - **Complete boot-to-gameplay loop** — Boot, MSU-1 init, losers screen, logo intro, title screen, gameplay
 
 ## Building
@@ -57,7 +57,7 @@ The project builds under Linux/WSL using `make` and a Python 3 toolchain. The as
 make clean && make
 ```
 
-The MSU-1 video data pipeline is a separate step that extracts video frames from Daphne laserdisc segment files and packages them for the SNES.
+Use the rebuilt `SuperDragonsLairArcade.sfc` with matching MSU and PCM files for the timing, controller, display and storage fixes. The new encoder can only change colors and tile detail when you [rebuild the MSU video](BUILD.md#re-encode-existing-frames). You can reuse full-color frames and existing audio.
 
 For full build instructions, prerequisites, video pipeline details, and troubleshooting, see **[`BUILD.md`](BUILD.md)**.
 
@@ -73,7 +73,7 @@ python converter/gui.py
 ```
 
 **Video Pipeline:**
-- **Scene and chapter browser** — select any of the 29 scenes, browse its chapters, and preview extracted frames
+- **Scene and chapter browser** — browse all 40 source scenes, including reversed rooms, and preview extracted frames
 - **Side-by-side preview** — source frame alongside the SNES 4BPP tile reconstruction, updated live as you adjust settings
 - **Frame scrubber** — drag to navigate through chapter frames, or use arrow keys for single-frame stepping
 - **Quality controls** — dithering method (none / Floyd-Steinberg / ordered Bayer), palette count (1-8 sub-palettes), max tile count, grayscale mode, shared palette (per-chapter temporal stability), and palette optimization method (K-Means or Tile-Aware)
@@ -85,8 +85,8 @@ python converter/gui.py
 **Event Timeline Editor:**
 - **Multi-track timeline** — each direction event (left, right, up, down, action) is drawn on its own horizontal lane, color-coded by direction, so overlapping events are always visible and individually selectable
 - **Drag to move and resize** — click and drag an event bar to reposition it in time; drag the edges to adjust the start or end frame. Arrow overlay on the source preview updates in real time
-- **Right-click context menu** — add new events at any position, delete events, change direction, toggle correct path vs. death trap, or set the target chapter for transitions
-- **Save XML** — write edited events back to `data/events/*.xml`, preserving non-direction events (checkpoints, room transitions) verbatim. Round-trips frame positions back to absolute timestamps
+- **Right-click context menu** — add new events at any position, delete events, change direction, check prompt visibility, or set the target chapter. The editor and ROM compiler use the same rules for fatal destinations and overlapping moves
+- **Save XML** — write edited events back to `data/events/*.xml`, preserving chapter settings and non-direction events (checkpoints, room transitions). Round-trips frame positions back to absolute timestamps
 - **Export Lua** — generate DirkSimple `game.lua` format for the current chapter in a copy-to-clipboard dialog, making it easy to contribute timing fixes upstream
 - **Dirty state tracking** — modified indicator with save prompts on chapter switch and window close, so you never lose edits accidentally
 
@@ -125,11 +125,11 @@ Boot → MSU-1 init → losers screen → logo intro → title screen
   → level select → first chapter → [player input] → next chapter → ... → scene complete → next scene
 ```
 
-Chapter events are generated from XML data files in `data/events/` — over 516 of them, covering every move in the original arcade game.
+The ROM compiles event timing and outcomes from `data/events/`. It hides prompts that lead to a death animation and shows alternatives when their input windows only partly overlap. A late move can skip repeated footage in the next chapter only up to the first visible prompt. The original input windows and destinations stay in the event table.
 
 ### Source Layout
 - `src/` — all 65816 assembly source (core engine, objects, scripts)
-- `data/events/` — 516 XML chapter definitions with timing and event data
+- `data/events/` — 518 XML chapter definitions with timing and event data
 - `data/chapters/` — generated assembly from the XML files
 - `tools/` — Python utilities for video pipeline, graphics conversion, and XML parsing
 - `schwag/` — print-ready packaging materials (manual, stickers, cards, etc.)
@@ -144,7 +144,7 @@ Chapter events are generated from XML data files in `data/events/` — over 516 
 - [`data/events/README.md`](data/events/README.md) — Chapter XML reference
 - [`data/sounds/README.md`](data/sounds/README.md) — Sound system and asset documentation
 - [`data/backgrounds/README.md`](data/backgrounds/README.md) — Background asset status
-- [`data/chapter_event_inventory.md`](data/chapter_event_inventory.md) — Event coverage tracking (516 chapters)
+- [`data/chapter_event_inventory.md`](data/chapter_event_inventory.md) — Event coverage tracking
 
 ## Hardware Targets
 

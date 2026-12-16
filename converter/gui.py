@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import glob
+import math
 import shutil
 import signal
 import subprocess
@@ -59,18 +60,8 @@ CONVERTER_DIR = PROJECT_ROOT / "converter"
 if str(CONVERTER_DIR) not in sys.path:
     sys.path.insert(0, str(CONVERTER_DIR))
 
-SCENE_PREFIXES = {
-    'introduction': 'intr_', 'vestibule': 'vest_', 'snake_room': 'snkr_',
-    'bower': 'bowr_', 'fire_room': 'firm_', 'throne_room': 'thrn_',
-    'tilting_room': 'tltr_', 'tentacle_room': 'tntr_', 'wind_room': 'wndr_',
-    'giddy_goons': 'gg_', 'catwalk_bats': 'cwbt_', 'mudmen': 'mudm_',
-    'rolling_balls': 'rbal_', 'underground_river': 'ugr_', 'flaming_ropes': 'flrp_',
-    'flying_horse': 'fh_', 'bubbling_cauldron': 'bcld_', 'giant_bat': 'gbat_',
-    'crypt_creeps': 'cc_', 'alice_room': 'alrm_', 'robot_knight': 'rk_',
-    'smithee': 'sm_', 'smithee_reversed': 'smr_', 'grim_reaper': 'gr_',
-    'yellow_brick_road': 'ybr_', 'black_knight': 'bknt_', 'lizard_king': 'lzkg_',
-    'the_dragons_lair': 'tdl_', 'attract_mode': 'atmd_',
-}
+from lua_scene_exporter import SCENE_PREFIXES
+from xmlsceneparser import EVENT_FPS, select_prompt
 
 TARGET_FPS = 24000.0 / 1001.0  # ~23.976 fps
 EVENTS_DIR = PROJECT_ROOT / "data" / "events"
@@ -133,9 +124,12 @@ class ChapterEvent:
     direction: str       # 'left', 'right', 'up', 'down', 'action'
     start_frame: int     # chapter-relative
     end_frame: int       # chapter-relative
-    label: str           # 'direction-1' = correct, others = death traps
+    label: str           # XML identifier, independent of gameplay outcome
     target: str          # result chapter name
     result_type: str = 'playchapter'  # 'playchapter', 'none', 'lastcheckpoint', etc.
+    show_prompt: bool = False
+    original_start_ms: Optional[int] = None
+    original_end_ms: Optional[int] = None
 
 
 @dataclass
@@ -147,7 +141,29 @@ class ChapterMeta:
     chapter_start_frame: Optional[int]  # laserdisc frame attr (may be absent)
     default_result_type: str      # 'playchapter', 'lastcheckpoint', etc.
     default_result_target: str    # target chapter name or ''
-    non_direction_events: list    # raw XML strings for checkpoint etc. (preserved verbatim)
+    root: ET.Element              # keep chapter metadata and non-direction events
+
+
+def _update_prompt_flags(events):
+    """Apply the ROM compiler's prompt decisions in XML order, including edits."""
+    visible = []
+    for ev in events:
+        ev.show_prompt = ev.direction in DIR_POSITIONS and select_prompt(
+            EVENTS_DIR, visible, ev.result_type, ev.target, ev.start_frame, ev.end_frame)
+
+
+def _event_frame(chapter_ms, timestamp_ms):
+    # Match xmlsceneparser: truncate absolute frames before subtracting.
+    rate = EVENT_FPS * 0.001
+    return min(0xffff, max(0, int(timestamp_ms * rate) - int(chapter_ms * rate)))
+
+
+def _event_timestamp(chapter_ms, frame, original_ms):
+    """Preserve untouched timestamps and round edited boundaries into the chosen frame."""
+    if original_ms is not None and _event_frame(chapter_ms, original_ms) == frame:
+        return original_ms
+    rate = EVENT_FPS * 0.001
+    return max(chapter_ms, math.ceil((int(chapter_ms * rate) + frame) / rate))
 
 
 def _parse_time_ms(el) -> float:
@@ -216,25 +232,20 @@ def _parse_chapter_events(chapter_name: str) -> Tuple[List[ChapterEvent], Option
 
     events_el = root.find("events")
 
-    # Collect non-direction events as raw XML strings
-    non_direction_events = []
     results = []
 
     if events_el is not None:
         for ev in events_el.findall("event"):
             if ev.get("type") != "direction":
-                # Preserve non-direction events verbatim
-                non_direction_events.append(
-                    ET.tostring(ev, encoding="unicode"))
                 continue
 
             # Direction type
-            direction = "action"
+            direction = "unknown"
             params = ev.find("params")
             if params is not None:
-                for s in params.findall("str"):
+                for s in params:
                     if s.get("key") == "type":
-                        direction = s.get("value", "action")
+                        direction = s.get("value") or "unknown"
 
             # Event timeline (absolute timestamps)
             ev_tl = ev.find("timeline")
@@ -249,8 +260,8 @@ def _parse_chapter_events(chapter_name: str) -> Tuple[List[ChapterEvent], Option
             end_ms = _parse_time_ms(ev_end)
 
             # Convert to chapter-relative frames
-            start_frame = max(0, int((start_ms - ch_start_ms) / 1000.0 * TARGET_FPS))
-            end_frame = max(0, int((end_ms - ch_start_ms) / 1000.0 * TARGET_FPS))
+            start_frame = _event_frame(ch_start_ms, start_ms)
+            end_frame = _event_frame(ch_start_ms, end_ms)
 
             # Label and result
             label = ev.get("label", "")
@@ -263,8 +274,11 @@ def _parse_chapter_events(chapter_name: str) -> Tuple[List[ChapterEvent], Option
                 label=label,
                 target=target,
                 result_type=result_type,
+                original_start_ms=start_ms,
+                original_end_ms=end_ms,
             ))
 
+    _update_prompt_flags(results)
     meta = ChapterMeta(
         chapter_name=chapter_name,
         chapter_start_ms=ch_start_ms,
@@ -272,7 +286,7 @@ def _parse_chapter_events(chapter_name: str) -> Tuple[List[ChapterEvent], Option
         chapter_start_frame=ch_start_frame,
         default_result_type=default_result_type,
         default_result_target=default_result_target,
-        non_direction_events=non_direction_events,
+        root=root,
     )
 
     return (results, meta)
@@ -369,6 +383,7 @@ class MSUGeneratorGUI:
         # Event overlay state
         self._chapter_events = []  # List[ChapterEvent] for current chapter
         self._chapter_meta = None  # ChapterMeta for current chapter
+        self._displayed_frame = 0
 
         # Event editing state
         self._events_dirty = False
@@ -395,19 +410,9 @@ class MSUGeneratorGUI:
         nav_frame.pack(fill=tk.X, pady=(0, 4))
 
         ttk.Label(nav_frame, text="Scene:").pack(side=tk.LEFT)
-        scene_names = [
-            "All Scenes",
-            "introduction", "vestibule", "snake_room", "bower", "fire_room",
-            "throne_room", "tilting_room", "tentacle_room", "wind_room",
-            "giddy_goons", "catwalk_bats", "mudmen", "rolling_balls",
-            "underground_river", "flaming_ropes", "flying_horse",
-            "bubbling_cauldron", "giant_bat", "crypt_creeps", "alice_room",
-            "robot_knight", "smithee", "smithee_reversed", "grim_reaper",
-            "yellow_brick_road", "black_knight", "lizard_king",
-            "the_dragons_lair", "attract_mode",
-        ]
+        scene_names = ["All Scenes", *SCENE_PREFIXES]
         self.scene_var = tk.StringVar(value="All Scenes")
-        scene_cb = ttk.Combobox(nav_frame, textvariable=self.scene_var, width=24,
+        scene_cb = ttk.Combobox(nav_frame, textvariable=self.scene_var, width=32,
                                 values=scene_names, state="readonly")
         scene_cb.pack(side=tk.LEFT, padx=(4, 0))
         scene_cb.bind("<<ComboboxSelected>>", lambda e: self._on_scene_changed())
@@ -1274,8 +1279,8 @@ class MSUGeneratorGUI:
         # Show first frame
         self._show_frame(0)
         evt_count = len(self._chapter_events)
-        correct = sum(1 for e in self._chapter_events if e.label == 'direction-1')
-        evt_msg = f", {evt_count} events ({correct} correct)" if evt_count else ""
+        prompts = sum(e.show_prompt for e in self._chapter_events)
+        evt_msg = f", {evt_count} events ({prompts} visible prompts)" if evt_count else ""
         self._log(f"Loaded {chapter}: {num_frames} frames{evt_msg}")
 
     def _clear_preview(self):
@@ -1569,8 +1574,8 @@ class MSUGeneratorGUI:
             x1 = int(ev.end_frame / total_frames * cw)
             x1 = max(x1, x0 + 2)  # minimum 2px wide
             color = DIR_COLORS.get(ev.direction, '#888888')
-            # Death traps (label != 'direction-1') drawn dimmer
-            if ev.label != 'direction-1':
+            # Keep unprompted inputs editable on the timeline.
+            if not ev.show_prompt:
                 color = self._dim_color(color, 0.35)
             c.create_rectangle(x0, y0 + 1, x1, y1 - 1, fill=color, outline="")
 
@@ -1699,7 +1704,6 @@ class MSUGeneratorGUI:
             ev.end_frame = new_end
 
         self._mark_events_dirty()
-        self._redraw_event_canvas()
 
     def _on_evt_release(self, event):
         """Mouse button released: end drag."""
@@ -1724,14 +1728,8 @@ class MSUGeneratorGUI:
                     command=lambda d=d: self._change_event_direction(idx, d))
             menu.add_cascade(label="Change Direction", menu=dir_menu)
 
-            # Correct path toggle
-            if ev.label == 'direction-1':
-                menu.add_command(label="Mark as Death Trap",
-                                 command=lambda: self._set_event_label(idx, False))
-            else:
-                menu.add_command(label="Mark as Correct Path",
-                                 command=lambda: self._set_event_label(idx, True))
-
+            menu.add_command(label="Prompt shown" if ev.show_prompt else "Prompt hidden",
+                             state=tk.DISABLED)
             menu.add_command(label="Set Target Chapter...",
                              command=lambda: self._edit_event_target(idx))
             menu.add_separator()
@@ -1780,12 +1778,11 @@ class MSUGeneratorGUI:
             end_frame=end,
             label=label,
             target="",
-            result_type="playchapter",
+            result_type="none",
         )
         self._chapter_events.append(ev)
         self._selected_event_idx = len(self._chapter_events) - 1
         self._mark_events_dirty()
-        self._redraw_event_canvas()
 
     def _delete_event(self, idx):
         """Delete event at index."""
@@ -1793,32 +1790,12 @@ class MSUGeneratorGUI:
             self._chapter_events.pop(idx)
             self._selected_event_idx = -1
             self._mark_events_dirty()
-            self._redraw_event_canvas()
 
     def _change_event_direction(self, idx, direction):
         """Change the direction of event at index."""
         if 0 <= idx < len(self._chapter_events):
             self._chapter_events[idx].direction = direction
             self._mark_events_dirty()
-            self._redraw_event_canvas()
-            # Refresh arrow overlay
-            frame_idx = int(self.scrub_var.get())
-            self._draw_event_overlay(frame_idx)
-
-    def _set_event_label(self, idx, is_correct):
-        """Toggle event between correct path (direction-1) and death trap."""
-        if not (0 <= idx < len(self._chapter_events)):
-            return
-        if is_correct:
-            # Demote any existing direction-1
-            for i, ev in enumerate(self._chapter_events):
-                if ev.label == 'direction-1':
-                    ev.label = f'direction-{i + 1}'
-            self._chapter_events[idx].label = 'direction-1'
-        else:
-            self._chapter_events[idx].label = f'direction-{idx + 1}'
-        self._mark_events_dirty()
-        self._redraw_event_canvas()
 
     def _edit_event_target(self, idx):
         """Edit target chapter name via dialog."""
@@ -1830,17 +1807,21 @@ class MSUGeneratorGUI:
             f"Target chapter for {ev.direction} event:",
             initialvalue=ev.target,
             parent=self.root)
-        if result is not None:
+        if result is not None and result.strip() != ev.target:
             ev.target = result.strip()
+            ev.result_type = "playchapter" if ev.target else "none"
             self._mark_events_dirty()
 
     # ------------------------------------------------------------------
     # Dirty state tracking
     # ------------------------------------------------------------------
     def _mark_events_dirty(self):
-        """Mark events as modified."""
+        """A timing or target edit can change other events' visibility too."""
         self._events_dirty = True
         self._update_evt_dirty_label()
+        _update_prompt_flags(self._chapter_events)
+        self._redraw_event_canvas()
+        self._draw_event_overlay(self._displayed_frame)
 
     def _clear_events_dirty(self):
         """Clear the modified flag."""
@@ -1875,6 +1856,7 @@ class MSUGeneratorGUI:
 
     def _draw_event_overlay(self, frame_idx):
         """Draw directional arrows on the source canvas for active events."""
+        self._displayed_frame = frame_idx
         self.src_canvas.delete("event_overlay")
         if not self._chapter_events:
             return
@@ -1893,10 +1875,7 @@ class MSUGeneratorGUI:
         offset_y = (ch_canvas - img_h * scale) / 2
 
         for ev in self._chapter_events:
-            # Only show correct-path arrows (direction-1)
-            if ev.label != 'direction-1':
-                continue
-            if not (ev.start_frame <= frame_idx < ev.end_frame):
+            if not ev.show_prompt or not (ev.start_frame <= frame_idx < ev.end_frame):
                 continue
 
             pos = DIR_POSITIONS.get(ev.direction)
@@ -1954,39 +1933,23 @@ class MSUGeneratorGUI:
         if meta is None:
             return
 
-        # Build XML tree
-        root = ET.Element("chapter", name=meta.chapter_name)
-
-        # Chapter timeline
-        tl = ET.SubElement(root, "timeline")
-        ts_attrs = self._ms_to_time_attrs(meta.chapter_start_ms,
-                                           frame=meta.chapter_start_frame)
-        ET.SubElement(tl, "timestart", **ts_attrs)
-        te_attrs = self._ms_to_time_attrs(meta.chapter_end_ms)
-        ET.SubElement(tl, "timeend", **te_attrs)
-
-        ET.SubElement(root, "params")
-        ET.SubElement(root, "macros")
-
-        # Events
-        events_el = ET.SubElement(root, "events")
-
-        # Non-direction events (preserved verbatim)
-        for raw_xml in meta.non_direction_events:
-            try:
-                parsed = ET.fromstring(raw_xml)
-                events_el.append(parsed)
-            except ET.ParseError:
-                pass
+        # Preserve chapter-level kills_player, result and timing metadata.
+        root = meta.root
+        events_el = root.find("events")
+        if events_el is None:
+            events_el = ET.SubElement(root, "events")
+        for old in events_el.findall("event[@type='direction']"):
+            events_el.remove(old)
 
         # Direction events from editor
         for ev in self._chapter_events:
             # Convert chapter-relative frames back to absolute ms
-            abs_start_ms = meta.chapter_start_ms + ev.start_frame / TARGET_FPS * 1000
-            abs_end_ms = meta.chapter_start_ms + ev.end_frame / TARGET_FPS * 1000
+            abs_start_ms = _event_timestamp(meta.chapter_start_ms, ev.start_frame, ev.original_start_ms)
+            abs_end_ms = _event_timestamp(meta.chapter_start_ms, ev.end_frame, ev.original_end_ms)
 
+            macro = ev.direction if ev.direction in ("action", "start") else "direction"
             ev_el = ET.SubElement(events_el, "event",
-                                  type="direction", automacro="direction",
+                                  type="direction", automacro=macro,
                                   label=ev.label)
             ev_tl = ET.SubElement(ev_el, "timeline")
             ET.SubElement(ev_tl, "timestart", **self._ms_to_time_attrs(abs_start_ms))
@@ -1996,17 +1959,8 @@ class MSUGeneratorGUI:
             ET.SubElement(params, "str", key="type", value=ev.direction)
 
             result = ET.SubElement(ev_el, "result")
-            if ev.result_type and ev.result_type != 'none':
-                attrs = {"name": ev.target} if ev.target else {}
-                ET.SubElement(result, ev.result_type, **attrs)
-            elif ev.target:
-                ET.SubElement(result, "none", name=ev.target)
-
-        # Chapter-level result
-        ch_result = ET.SubElement(root, "result")
-        if meta.default_result_type:
-            attrs = {"name": meta.default_result_target} if meta.default_result_target else {}
-            ET.SubElement(ch_result, meta.default_result_type, **attrs)
+            attrs = {"name": ev.target} if ev.target else {}
+            ET.SubElement(result, ev.result_type or "none", **attrs)
 
         # Write with indentation
         ET.indent(root, space="\t")
@@ -2064,8 +2018,9 @@ class MSUGeneratorGUI:
             if direction_str == 'action':
                 direction_str = 'button'
 
-            from_ms = ev.start_frame / TARGET_FPS * 1000
-            to_ms = ev.end_frame / TARGET_FPS * 1000
+            base = meta.chapter_start_ms
+            from_ms = _event_timestamp(base, ev.start_frame, ev.original_start_ms) - base
+            to_ms = _event_timestamp(base, ev.end_frame, ev.original_end_ms) - base
             from_s = int(from_ms // 1000)
             from_rem = int(from_ms % 1000)
             to_s = int(to_ms // 1000)
@@ -2234,6 +2189,7 @@ class MSUGeneratorGUI:
         idx = self._clip_frame_idx
         src_pil, snes_pil = self._clip_frames[idx]
         self._display_on_canvas(self.src_canvas, src_pil, "src_photo")
+        self._draw_event_overlay(int(self.scrub_var.get()) + idx)
         self._display_on_canvas(self.snes_canvas, snes_pil, "snes_photo")
 
         self._clip_frame_idx = (idx + 1) % len(self._clip_frames)

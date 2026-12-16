@@ -31,6 +31,7 @@ import json
 from pathlib import Path
 import numpy as np
 from PIL import Image
+from lua_scene_exporter import SCENE_PREFIXES
 from tiledpalettequant import (RGB_WEIGHTS, color_distances, fit_tile_palettes,
                                map_tiles, palette_colors)
 
@@ -73,38 +74,6 @@ SCALE_STRETCH = 'stretch'
 SCALE_FIT = 'fit'
 SCALE_CROP = 'crop'
 
-# Scene name -> chapter prefix mapping (29 scenes)
-SCENE_PREFIXES = {
-    'introduction': 'intr_',
-    'vestibule': 'vest_',
-    'snake_room': 'snkr_',
-    'bower': 'bowr_',
-    'fire_room': 'firm_',
-    'throne_room': 'thrn_',
-    'tilting_room': 'tltr_',
-    'tentacle_room': 'tntr_',
-    'wind_room': 'wndr_',
-    'giddy_goons': 'gg_',
-    'catwalk_bats': 'cwbt_',
-    'mudmen': 'mudm_',
-    'rolling_balls': 'rbal_',
-    'underground_river': 'ugr_',
-    'flaming_ropes': 'flrp_',
-    'flying_horse': 'fh_',
-    'bubbling_cauldron': 'bcld_',
-    'giant_bat': 'gbat_',
-    'crypt_creeps': 'cc_',
-    'alice_room': 'alrm_',
-    'robot_knight': 'rk_',
-    'smithee': 'sm_',
-    'smithee_reversed': 'smr_',
-    'grim_reaper': 'gr_',
-    'yellow_brick_road': 'ybr_',
-    'black_knight': 'bknt_',
-    'lizard_king': 'lzkg_',
-    'the_dragons_lair': 'tdl_',
-    'attract_mode': 'atmd_',
-}
 AUDIO_SAMPLE_RATE = 44100
 AUDIO_CHANNELS = 2
 MSU1_AUDIO_HEADER = b"MSU1" + struct.pack('<I', 0)  # "MSU1" + loop point (0 = no loop)

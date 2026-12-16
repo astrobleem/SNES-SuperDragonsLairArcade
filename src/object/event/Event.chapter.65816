@@ -41,8 +41,12 @@
 
   NEW Msu1.CLS.PTR event.msu1Handler
 
+  ; Last chapter argument is the first visible prompt frame + 1, or 0.
+  lda OBJECT.CALL.ARG.6,s
+  pha
   lda.b event.chapterId
   CALL Msu1.playVideo.MTD event.msu1Handler
+  pla
 
   rts
 

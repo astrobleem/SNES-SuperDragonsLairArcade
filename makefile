@@ -37,7 +37,7 @@ gfx_video_flags := $(verify) -optimize on -tilethreshold 13 -maxtiles 512 -palet
 gfx_sprite_flags := $(verify) -optimize on -tilethreshold 10 -palettes 2 -bpp 4 -mode sprite
 
 msu1converter := ./tools/msu1blockwriter.py
-msu1flags := -title "SUPER DRAGON'S LAIR ARCADE"
+msu1flags := -title "SUPER DRAGON'S LAIR"
 
 msu1audioconverter := ./tools/msu1pcmwriter.py
 songconverter := ./tools/mod2snes.py
@@ -100,7 +100,7 @@ scriptmaster := $(chapterfolder)/chapter.include
 
 scripteventxml := xml
 chapterscript := script
-scripteventxmls := $(sort $(shell find $(datadir)/ -type f -name '*.$(scripteventxml)'))
+scripteventxmls := $(sort $(wildcard $(eventfolder)/*.$(scripteventxml)))
 chapterscripts := $(scripteventxmls:$(eventfolder)%.$(scripteventxml)=$(chapterfolder)%/chapter.$(chapterscript))
 chapteridfiles := $(shell find $(datadir)/ -type f -name 'chapter.id.*')
 
@@ -163,7 +163,7 @@ $(linkobjectfile): $(objects)
 
 #compile 65816 assembler sourcefiles
 #Static Pattern Rules $(targets): target-pattern: target-prereqs
-$(objects): $(builddir)/%.$(asmobj): %.$(asmsource) %.$(asmheader) $(configfiles) $(scriptfiles) $(interfacefiles) $(inheritancefiles) $(datafiles) | $(builddirs)
+$(objects): $(builddir)/%.$(asmobj): %.$(asmsource) %.$(asmheader) $(configfiles) $(scriptfiles) $(interfacefiles) $(inheritancefiles) $(datafiles) $(chapterfolder)/chapter_ld_frames.inc | $(builddirs)
 	$(assembler) $(assemblerflags) $< $@
 
 #link spc700 objects
@@ -219,24 +219,22 @@ $(converted_bg_animations): $(builddir)/%.$(spriteanimation): % | $(builddirs)
 	$(animation_converter) $($(filter gfx_%, $(subst .,$(space), $@))_flags) -infolder $< -outfile $@
 
 
-# Generate LD frame lookup table for MSU-1 skip feature
-$(chapterfolder)/chapter_ld_frames.inc: $(chapterscripts)
-	python3 tools/generate_ld_frame_table.py --events-dir $(eventfolder) --chapters-dir $(chapterfolder) --output $@
+# Each prompt depends on the destination chapter's death flags. Regenerate
+# the tables together when either the compiler or any chapter XML changes.
+$(chapterscripts): $(chapterfolder)%/chapter.$(chapterscript): $(eventfolder)%.$(scripteventxml) $(xmlchapterconverter) $(scripteventxmls)
+	python3 $(xmlchapterconverter) -infile $< -outfolder $(chapterfolder)
 
-#hack used for initial script/chapter building, not really part of the actual build process
-$(chapterscripts): $(chapterfolder)%/chapter.$(chapterscript):$(eventfolder)%.$(scripteventxml)
-	$(xmlchapterconverter) -infile $< -outfolder $(chapterfolder)
-#	$(xmlchapterconverter) -infile $< -outfolder $(chapterfolder) -videofile $(videofile) -convertedframefolder $(convertedframefolder) -convertedoutfolder $(builddir)/$(chapterfolder)
+# Replace the parser's append-only lists in stable ID order after all workers
+# finish. Incremental builds must never include a chapter more than once.
+$(chapterfolder)/chapter_ld_frames.inc: $(chapterscripts) tools/generate_ld_frame_table.py
+	@printf '.include "%s"\n' $(chapterscripts) > $(chapterfolder)/chapter.include
+	@printf '.include "%s"\n' $(chapterscripts:%.script=%.data) > $(chapterfolder)/chapter_data.include
+	python3 tools/generate_ld_frame_table.py --events-dir $(eventfolder) --chapters-dir $(chapterfolder) --output $@
 
 clean:
 	$(RM) $(chapterfolder)/chapter.include
 	$(RM) $(chapterfolder)/chapter_data.include
 	$(RM) $(chapterfolder)/chapter_ld_frames.inc
-	@for dir in $$(find $(chapterfolder) -mindepth 1 -maxdepth 1 -type d | sort); do \
-		name=$$(basename "$$dir"); \
-		echo '.include "data/chapters/'"$$name"'/chapter.script"' >> $(chapterfolder)/chapter.include; \
-		echo '.include "data/chapters/'"$$name"'/chapter.data"' >> $(chapterfolder)/chapter_data.include; \
-	done
 	$(RD) $(builddir)
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 	find . -type f -name '*.pyc' -delete 2>/dev/null || true

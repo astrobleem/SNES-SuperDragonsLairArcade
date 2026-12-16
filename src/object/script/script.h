@@ -74,6 +74,7 @@ _CHAPTER.init:
   ;(old=0 → ~old=$FFFF → trigger = $FFFF AND held_button = held_button).
   ;Preserving old ensures held buttons stay "already pressed" across chapters.
   stz.w inputDevice.trigger
+  stz.w GLOBAL.pendingTrigger
 
   ;set chapter properties and kill other chapter scripts
   lda.w #OBJECT.PROPERTIES.isChapter

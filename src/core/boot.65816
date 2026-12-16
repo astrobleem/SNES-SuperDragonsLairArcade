@@ -61,6 +61,11 @@ core.boot.init:
 ;tier 0 main loop starts here:
 core.boot.mainLoop:
     jsr core.nmi.waitFrame
+    ; Consume each button edge once, even if a long DMA delayed object play.
+    rep #$30
+    lda.w GLOBAL.pendingTrigger
+    trb.w GLOBAL.pendingTrigger
+    sta.w inputDevice.trigger
 	jsr core.oam.play
 	jsr core.object.play
 
@@ -138,15 +143,19 @@ IrqHookUp:
 .org $ffc0
 .section "header hack" force
   .db "SUPER DRAGON'S LAIR  "
-  .db $31	;mapping
+.ends
+
+; WLA emits the FastROM HiROM mapping byte at $ffd5.
+.org $ffd6
+.section "header fields" force
   .db $2	;cartridgetype
   .db 10	;romsize
   .db 1	;sramsize
-  .db 2	;country
+  .db 1	;country: North America (NTSC)
   .db $33	;licenseecode
   .db 2	;version
-  .dw $F9D8
-  .dw $0627
+  ; Reserve both words so no free section occupies them before WLA computes the checksum.
+  .dsb 4, $00
 .ends
 
 

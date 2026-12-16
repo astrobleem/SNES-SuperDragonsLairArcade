@@ -17,6 +17,7 @@
 .ramsection "global.input" bank 0 slot 1
   CheckJoypadMode	db
   inputDevice INSTANCEOF input INPUT.DEVICE.COUNT
+  GLOBAL.pendingTrigger dw
 .ends
 
 .base BSL

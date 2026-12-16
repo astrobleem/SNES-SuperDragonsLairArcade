@@ -1,7 +1,8 @@
 .include "src/config/config.inc"
 
 
-.define MSU1_SEEK_TIMEOUT $2000
+; Poll counts, independent of NMI (which may be disabled while seeking).
+.define MSU1_SEEK_TIMEOUT $ffff
 .define MSU1_FILE.TITLE.LEN 21
 
 .struct MSU1_FILE
@@ -17,6 +18,7 @@
 .struct vars
   currentTrack dw
   audioPlaying db
+  audioReady db
 .endst
 
 ;zp-vars

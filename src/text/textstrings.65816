@@ -8,7 +8,7 @@ T_EXCP_exception:
     .dw $42
     .db TC_sub
     .dw T_EXCP_starLine.PTR
-    .db "a fatal error has occured!",TC_brk
+    .db "A fatal error occurred.",TC_brk
     .db TC_sub
     .dw T_EXCP_starLine.PTR
     .db "error-message:"
@@ -16,9 +16,13 @@ T_EXCP_exception:
     .dw $1c2
     .db TC_sub
     .dw T_EXCP_starLine.PTR
-    .db "Data access errors may be",TC_brk
-    .db "caused by slow storage media",TC_brk
-    .db "or bad and/or missing files.",TC_brk,
+    .db "Error ",TC_hToS
+    .dw excErr
+    .db excErr>>16,1,"  PC ",TC_hToS
+    .dw excPc
+    .db excPc>>16,2,TC_brk
+    .db "Include this screen when",TC_brk
+    .db "reporting the problem.",TC_brk
     .db TC_sub
     .dw T_EXCP_starLine.PTR
     .db TC_end
@@ -285,15 +289,14 @@ T_EXCP_E_Msu1NotPresent:
 T_EXCP_E_Msu1FileNotPresent:
 	.db TC_pos
 	.dw $102
-	.db "Found Msu1 hardware, but",TC_brk
-	.db "valid Msu1 data-file is",TC_brk
-	.db "missing.",TC_end
+	.db "MSU-1 file missing or",TC_brk
+	.db "header does not match ROM.",TC_end
 
 T_EXCP_E_Msu1SeekTimeout:
 	.db TC_pos
 	.dw $102
-	.db "Timeout while seeking to",TC_brk
-	.db "adress in Msu1 data-file.",TC_end
+	.db "MSU-1 data seek timed out.",TC_brk
+	.db "Check card and MSU file.",TC_end
 
 T_EXCP_E_Msu1InvalidFrameRequested:
 	.db TC_pos
@@ -470,7 +473,7 @@ T_EXCP_E_Msu1InvalidChapter:
 	.dw $102
 	.db "Video chapter ",TC_hToS
 	.dw excArgs
-	.db excArgs>>16,1,TC_brk
+	.db excArgs>>16,2,TC_brk
 	.db "is invalid.",TC_end
 
 T_EXCP_E_Msu1AudioSeekTimeout:

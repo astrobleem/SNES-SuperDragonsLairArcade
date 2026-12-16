@@ -13,6 +13,7 @@ import sys
 import string
 import logging
 import xml.dom.minidom
+import xml.etree.ElementTree as ET
 import subprocess
 
 
@@ -24,11 +25,11 @@ logging.basicConfig( filename='debug.log',
                     format='%(message)s')
 '''
 
-logging.basicConfig( level=logging.INFO, format='%(message)s')
-
+EVENT_FPS = 23.9777
 options = {}
 
 def main():
+  logging.basicConfig(level=logging.INFO, format='%(message)s')
   options = UserOptions( sys.argv, {
     'infile'        : {
       'value'            : '',
@@ -73,7 +74,7 @@ def main():
       'type'            : 'str'
       },      
     'fps'        : {
-      'value'            : 23.9777,
+      'value'            : EVENT_FPS,
       'type'            : 'float',
       'min'                : 1.00,
       'max'                : 30.00
@@ -81,8 +82,7 @@ def main():
   })
 
   logging.debug('xml parse start')
-  if not os.path.exists(options.get('outfolder')):
-    os.makedirs(options.get('outfolder'))
+  os.makedirs(options.get('outfolder'), exist_ok=True)
 
   #enumerate chapters — determine chapternumber from alphabetical position among all event XMLs
   # This matches generate_msu_data.py's sorted(os.listdir()) ordering for MSU-1 chapter IDs
@@ -372,26 +372,40 @@ SCENE_INDEX_MAP = {
 }
 
 def is_death_chapter(events_dir, chapter_name):
-  """Check if a chapter's XML result is lastcheckpoint (death chapter)."""
+  """Death animations can chain to another chapter before lastcheckpoint."""
   for name in (chapter_name, chapter_name.replace('_', '-')):
     xml_path = os.path.join(events_dir, '%s.xml' % name)
     if os.path.exists(xml_path):
       try:
-        with open(xml_path, 'rb') as f:
-          dom = xml.dom.minidom.parseString(f.read())
-        for chapter in dom.getElementsByTagName('chapter'):
-          result_parent = [c for c in chapter.childNodes
-                           if c.nodeType == c.ELEMENT_NODE
-                           and c.tagName == 'result']
-          if result_parent:
-            children = [c for c in result_parent[0].childNodes
-                        if c.nodeType == c.ELEMENT_NODE]
-            if children and children[0].tagName == 'lastcheckpoint':
-              return True
+        root = ET.parse(xml_path).getroot()
+      except (OSError, ET.ParseError):
         return False
-      except:
-        return False
+      for chapter in root.iter('chapter'):
+        # Only inspect chapter-level metadata. A playable chapter can contain
+        # individual direction events that lead to death.
+        if chapter.find("params/*[@key='kills_player'][@value='1']") is not None:
+          return True
+        if (chapter.find('result/lastcheckpoint') is not None or
+            chapter.find('result/restartchapter') is not None):
+          return True
+      return False
   return False
+
+def select_prompt(events_dir, visible_prompts, result, target, start_frame, end_frame):
+  """In XML order, record each visible prompt in the chapter's list."""
+  if start_frame >= end_frame or result in ('lastcheckpoint', 'restartchapter'):
+    return False
+  target = (target or 'none').replace('-', '_')
+  if result == 'playchapter' and target != 'none' and is_death_chapter(events_dir, target):
+    return False
+
+  # The hide flag applies to the whole event. Keep both valid alternatives
+  # during partial overlaps so neither loses its exclusive frames.
+  for prev_result, prev_target, start, end in visible_prompts:
+    if prev_result == result and prev_target == target and start <= start_frame and end >= end_frame:
+      return False
+  visible_prompts.append((result, target, start_frame, end_frame))
+  return True
 
 def writeEventFile(events, options):
   chapterLabel = options.get('chapterlabel')
@@ -443,63 +457,38 @@ def writeEventFile(events, options):
         if event.type == 'chapter' and event.result == 'lastcheckpoint' and event.resultname == 'none':
           event.resultname = '%s_game_over' % prefix
 
-  # Pre-pass: hide duplicate arrows for overlapping correct-direction events.
-  # Among visible-arrow direction events that share overlapping time windows,
-  # keep the arrow only on the first event and hide the rest (bit 1 of arg1).
-  visible_dir_events = []
-  for event in events:
-    if event.type == 'direction_generic':
-      # Skip events whose arrows are already hidden (attract mode bit 0, or explicit bit 1)
-      if int(event.arg1) & 1:
-        continue
-      # Skip death-trap directions (their arrows will be hidden in the write loop)
-      is_death = False
-      if event.result in ('lastcheckpoint', 'restartchapter'):
-        is_death = True
-      elif event.result == 'playchapter' and event.resultname != 'none':
-        is_death = is_death_chapter(events_dir, event.resultname)
-      if is_death:
-        continue
-      sf = min(0xFFFF, max(0, event.framestart - chapterEvent.framestart))
-      ef = min(0xFFFF, max(0, event.frameend - chapterEvent.framestart))
-      visible_dir_events.append((event, sf, ef))
-  for i, (evt_i, sf_i, ef_i) in enumerate(visible_dir_events):
-    for j in range(i):
-      evt_j, sf_j, ef_j = visible_dir_events[j]
-      if sf_j < ef_i and sf_i < ef_j:  # intervals overlap
-        evt_i.arg1 = str(int(evt_i.arg1) | 2)
-        break
-
-  dataFile.write("%s.events:\n" % chapterLabel)
+  visible_prompts = []
+  records = []
   for event in events:
     result = event.result
     resultname = event.resultname
     startframe = min(0xFFFF, max(0, event.framestart - chapterEvent.framestart))
     endframe = min(0xFFFF, max(0, event.frameend - chapterEvent.framestart))
     arg1_val = event.arg1
-    if event.type == 'direction_generic':
-      # Hide arrow for death-trap directions (target chapter has lastcheckpoint result)
-      hide_arrow = False
-      if event.result in ('lastcheckpoint', 'restartchapter'):
-        hide_arrow = True
-      elif event.result == 'playchapter' and event.resultname != 'none':
-        hide_arrow = is_death_chapter(events_dir, event.resultname)
-      if hide_arrow:
+    if event.type == 'direction_generic' and event.arg0 != '0' and not (int(arg1_val) & 2):
+      if not select_prompt(events_dir, visible_prompts, result, resultname, startframe, endframe):
         arg1_val = str(int(arg1_val) | 2)
-    dataFile.write("    .dw Event.%s.CLS.PTR, $%04x, $%04x, EventResult.%s, %s, %s, %s\n" % (event.type, startframe, endframe, result, resultname, event.arg0, arg1_val))
+    records.append((event.type, startframe, endframe, result, resultname, event.arg0, arg1_val))
+
+  # The chapter's final argument caps overlap skipping in Msu1.playVideo.
+  # Zero means no prompts. Adding one also protects prompts starting on frame 0.
+  skip_limit = min((start + 1 for _, _, start, _ in visible_prompts), default=0)
+  dataFile.write("%s.events:\n" % chapterLabel)
+  for record in records:
+    if record[0] == 'chapter':
+      record = (*record[:-1], skip_limit)
+    dataFile.write("    .dw Event.%s.CLS.PTR, $%04x, $%04x, EventResult.%s, %s, %s, %s\n" % record)
   dataFile.write("    .dw 0\n")
   dataFile.close()
 
 
 def parseEvents(options):
   try:
-    xmlFile = open(options.get('infile'), 'rb')
+    with open(options.get('infile'), 'rb') as xmlFile:
+      xmlDom = xml.dom.minidom.parseString(xmlFile.read())
   except IOError:
-    logging.error('unable to find input xml file %s.' % options.get('infile'))
+    logging.error('unable to read input xml file %s.' % options.get('infile'))
     sys.exit(1)
-  
-  try:
-    xmlDom = xml.dom.minidom.parseString(xmlFile.read())
   except xml.parsers.expat.ExpatError:
     logging.error('unable to parse xml file %s.' % options.get('infile'))
     sys.exit(1)
@@ -510,10 +499,8 @@ def parseEvents(options):
     for event in chapter.getElementsByTagName('event'):
       eventList.append(Event(event, options))
 
-  # Do NOT sort by framestart — XML order must be preserved.
-  # DirkSimple marks direction-1 as the correct input.  Sorting by
-  # framestart can reorder events so a death-direction appears first,
-  # causing the overlap pre-pass to hide the correct arrow.
+  # XML order breaks ties between equivalent prompts, even when the
+  # first event in the chapter is a death trap.
   return eventList
 
 
@@ -586,7 +573,6 @@ class Event():
 
     if self.type == 'chapter':
       self.arg0 = options.get('chapternumber')
-      self.arg1 = self.parameters.get('cockpit', '0')
 
     self.__normalize_type()
 

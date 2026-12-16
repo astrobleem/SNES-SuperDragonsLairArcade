@@ -180,6 +180,12 @@ WRAM.CLEAR_PATTERN.STRING db
 .def IRQ.VPOS.PAL 191
 .def IRQ.VPOS.NTSC 186
 
+; The DMA IRQ blanks the remainder of the screen. End the entire video
+; above that line, with matching scroll and HDMA bounds.
+.def VIDEO.HEIGHT 160
+.def VIDEO.TOP.NTSC IRQ.VPOS.NTSC-VIDEO.HEIGHT
+.def VIDEO.TOP.PAL IRQ.VPOS.PAL-VIDEO.HEIGHT
+
 ;memory clear patterns
 .def MEMORY_CLEAR.ZERO 0
 .def MEMORY_CLEAR.NOP $eaea

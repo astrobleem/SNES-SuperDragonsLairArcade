@@ -17,8 +17,6 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-logging.basicConfig(level=logging.INFO, format='%(message)s')
-
 Token = Union[str, int, float, bool, None, Tuple[str, str]]
 
 
@@ -197,6 +195,8 @@ SCENE_ABBREVS = {
     'yellow_brick_road': 'ybr',
     'yellow_brick_road_reversed': 'ybrr',
 }
+
+SCENE_PREFIXES = {scene: prefix + "_" for scene, prefix in SCENE_ABBREVS.items()}
 
 # Sequence-level abbreviations for names > 17 chars
 SEQ_ABBREVS = {
@@ -975,6 +975,7 @@ def generate_xml(scene_name: str, seq_name: str, sequence: Dict, scene_order: Di
 # ============ Main ============
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format='%(message)s')
     parser = argparse.ArgumentParser(
         description='Generate XML event files from DirkSimple game.lua')
     parser.add_argument('--input', required=True, help='Path to game.lua')

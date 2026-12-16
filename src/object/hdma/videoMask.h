@@ -22,30 +22,22 @@ zpLen ds 0
 .base BSL
 .bank 0 slot 0
 
+; HDMA sets a full-width black mask outside the 160 video rows.
+; The visible run is split because one HDMA entry can span at most 127 lines.
 .section "VideoMaskTable.pal" superfree
-
-;direct, goes to W1L, W1R (window 1 position)
-;224 visible lines: 32 top border + 160 video + 32 bottom border (centered)
-;V_SCROLL=224 shifts BG up 32px so video row 0 aligns with screen line 32
 VideoMaskTable.pal:
-  .db $20, $00, $ff    ;32 lines: full-width window (black mask, top border)
-  .db $7f, $01, $00    ;127 lines: empty window (transparent, video part 1)
-  .db $21, $01, $00    ;33 lines: empty window (transparent, video part 2)
-  .db $20, $00, $ff    ;32 lines: full-width window (black mask, bottom border)
-  .db $00              ;end
-
+  .db VIDEO.TOP.PAL, $00, $ff
+  .db $7f, $01, $00
+  .db VIDEO.HEIGHT-$7f, $01, $00
+  .db 224-IRQ.VPOS.PAL, $00, $ff
+  .db $00
 .ends
 
 .section "VideoMaskTable.ntsc" superfree
-
-;224 visible lines: 32 top border + 160 video + 32 bottom border (centered)
-;V_SCROLL=224 shifts BG up 32px so video row 0 aligns with screen line 32
 VideoMaskTable.ntsc:
-  .db $20, $00, $ff    ;32 lines: full-width window (black mask, top border)
-  .db $7f, $01, $00    ;127 lines: empty window (transparent, video part 1)
-  .db $21, $01, $00    ;33 lines: empty window (transparent, video part 2)
-  .db $20, $00, $ff    ;32 lines: full-width window (black mask, bottom border)
-  .db $00              ;end
-
+  .db VIDEO.TOP.NTSC, $00, $ff
+  .db $7f, $01, $00
+  .db VIDEO.HEIGHT-$7f, $01, $00
+  .db 224-IRQ.VPOS.NTSC, $00, $ff
+  .db $00
 .ends
-

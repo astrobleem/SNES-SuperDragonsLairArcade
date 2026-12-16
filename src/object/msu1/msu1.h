@@ -1,6 +1,9 @@
 .include "src/config/config.inc"
 
-.define MSU1_SEEK_TIMEOUT $2000
+; Poll counts, independent of NMI (which may be disabled while seeking).
+.define MSU1_SEEK_TIMEOUT $ffff
+.define MSU1_DRAIN_TIMEOUT $2000 ; DATA_BUSY can start high until the first seek
+.define MSU1_FRAME_RETRIES 8
 .define MSU1_MAX_TILE_TRANSFER_LENGTH $2000
 .define MSU1_CHUNK_DIFFERENCE $380
 .define MSU1_FRAME_CYCLE_COUNT $ff
@@ -12,8 +15,6 @@
 .define VRAM_TILEMAP.LENGTH	$800
 .define VRAM_TILES	$2000
 .define CGRAM_PALETTE	0
-
-.define V_SCROLL    224
 
 
 
@@ -48,7 +49,10 @@
 .define MSU1.FRAMEBUFFER.PALETTESIZE $80 * 2
 
 .struct msu1Struct
-  tmp ds 8
+  tmp ds 4            ; shared by pointer arithmetic and frame header reads
+  frameRetries dw     ; must survive calls to _msu1SeekToFrame
+  forceFrameSeek db
+  audioReady db
   bpp	db
   fps db
   frameCount dw
@@ -78,7 +82,8 @@
   framebuffer.current.pointer dw
   currentFramebuffer ds 4
   currentStart dw
-  currentLength dw
+  paused db
+  _reserved db
   frameCycle db
   frameBusy db
   frameWait db
@@ -87,6 +92,7 @@
   videoMask ds 4
   videoMode db
   videoSkipFrame dw
+  videoSkipLimit dw
 .endst
 
 ;zp-vars

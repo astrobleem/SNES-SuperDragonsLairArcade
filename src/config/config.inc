@@ -16,6 +16,11 @@ SLOT 2 16	;zero-page ram. 16=debug value to check if all routines relocate prope
 .ROMBANKSIZE $10000    ; Every ROM bank is 64 KBytes in size, also necessary.
 .ROMBANKS 16           ; 8Mbits -- Tells WLA that you want to use 16 ROM banks.
 
+; WLA requires the same ROM and checksum settings in every 65816 object.
+.HIROM
+.FASTROM
+.COMPUTESNESCHECKSUM
+
 
 /*
 wla dx is a fucking piece of crap.

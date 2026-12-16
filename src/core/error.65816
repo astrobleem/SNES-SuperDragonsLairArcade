@@ -138,7 +138,8 @@ ExceptionNoErrMsg:
 	lda #INIDSP_BRIGHTNESS
 	sta INIDSP
 	
-	stp
+	; Keep the PPU running so emulators can display the diagnostic frame.
+-   bra -
 
 
 _printStringToScreen:

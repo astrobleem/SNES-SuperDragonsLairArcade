@@ -14,10 +14,12 @@ DMA_TRANSFER.MAX ds 0
 
 .def DMA_TRANSFER.OPTION.FIXED_SOURCE $80
 .def DMA_TRANSFER.OPTION.ACTIVE $40
+.def DMA_TRANSFER.OPTION.MSU_VIDEO $10 ; final CGRAM upload also presents the frame
 .def DMA_TRANSFER.OPTION.REVERSE $20    ;switch transfer direction, b-bus to a-bus
 
 .export DMA_TRANSFER.OPTION.FIXED_SOURCE
 .export DMA_TRANSFER.OPTION.REVERSE
+.export DMA_TRANSFER.OPTION.MSU_VIDEO
 ;structs:
 .struct dmaQueue	;must be 8 bytes in length
   transferLength dw
@@ -32,7 +34,7 @@ DMA_TRANSFER.MAX ds 0
 DMA_QUEUE.GLOBAL.START ds 0
 
 GLOBAL.currentDmaQueueSlot db
-GLOBAL.dmaQueueChannel.id db
+GLOBAL.msuDmaPending db
 GLOBAL.dmaQueueChannel.flag db
 GLOBAL.dmaQueueChannel.index dw
 GLOBAL.dmaQueue INSTANCEOF dmaQueue DMA_QUEUE_SLOTS

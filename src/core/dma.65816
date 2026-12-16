@@ -64,7 +64,6 @@ core.dma.init:
   jsr ClearWRAM
   
   jsr core.dma_channel.allocate
-  sta.w GLOBAL.dmaQueueChannel.id
   
   rep #$31
   and.w #$ff
@@ -75,8 +74,7 @@ core.dma.init:
   sta.w GLOBAL.dmaQueueChannel.flag
 
   rep #$31
-  lda.w GLOBAL.dmaQueueChannel.id
-  and.w #$ff
+  txa                    ; X still holds the allocated channel number
   asl a
   asl a
   asl a
@@ -128,7 +126,7 @@ core.dma.registerTransfer:
 
 ;got free slot, x is pointer to slot
 + lda 13,s
-  and.w #(DMA_TRANSFER.OPTION.FIXED_SOURCE | DMA_TRANSFER.OPTION.ACTIVE | DMA_TRANSFER.OPTION.REVERSE) ~$ff
+  and.w #(DMA_TRANSFER.OPTION.FIXED_SOURCE | DMA_TRANSFER.OPTION.ACTIVE | DMA_TRANSFER.OPTION.REVERSE | DMA_TRANSFER.OPTION.MSU_VIDEO) ~$ff
   cmp.w #DMA_TRANSFER.MAX
   bcc +
     ;reject invalid transfer type silently (return failure via clc)
@@ -159,7 +157,15 @@ core.dma.registerTransfer:
 	rts
 
 
-+ sta.w GLOBAL.dmaQueue.1.transferLength,x  
++ sta.w GLOBAL.dmaQueue.1.transferLength,x
+  ;A late seek may enqueue after the current IRQ. The producer must not
+  ;read or queue the next half until this one has actually drained.
+  lda.w GLOBAL.dmaQueue.1.transferType,x
+  bit.w #DMA_TRANSFER.OPTION.MSU_VIDEO
+  beq +
+    sep #$20
+    sta.w GLOBAL.msuDmaPending
++
   ;jsr core.nmi.start
   plx
   plp
@@ -214,7 +220,7 @@ dmaQueueLoop:
 	beq doneProcessingQueue
 
 	lda.w GLOBAL.dmaQueue.1.transferType,x
-	and.w #(DMA_TRANSFER.OPTION.FIXED_SOURCE | DMA_TRANSFER.OPTION.ACTIVE | DMA_TRANSFER.OPTION.REVERSE) ~$ff
+	and.w #(DMA_TRANSFER.OPTION.FIXED_SOURCE | DMA_TRANSFER.OPTION.ACTIVE | DMA_TRANSFER.OPTION.REVERSE | DMA_TRANSFER.OPTION.MSU_VIDEO) ~$ff
 	cmp.w #DMA_TRANSFER.MAX
 	bcc +
 	  ;skip corrupt/invalid DMA slot instead of crashing (FXPAK bus contention workaround)
@@ -240,7 +246,10 @@ dmaQueueLoop:
 	bra dmaQueueLoop
 
 doneProcessingQueue:
-  stx.w GLOBAL.currentDmaQueueSlot
+  txa
+  sep #$20
+  sta.w GLOBAL.currentDmaQueueSlot
+  stz.w GLOBAL.msuDmaPending
   plp
   rts
 
@@ -338,6 +347,19 @@ dmaQueueCgramTransfer:
   lda.w GLOBAL.dmaQueueChannel.flag
   sta.l MDMAEN
 
+  ;Only publish the hidden video layer after its palette DMA ran. A
+  ;chapter change can flush the queue between registration and this IRQ.
+  ;The following NMI latches MainScreen, just as for other layer updates.
+  lda.w GLOBAL.dmaQueue.1.transferType,y
+  bit.b #DMA_TRANSFER.OPTION.MSU_VIDEO
+  beq _cgramDone
+  lda.w MainScreen
+  bit.b #(T_BG1_ENABLE | T_BG2_ENABLE)
+  bne +
+    ora.b #T_BG1_ENABLE          ; first video frame targets BG2
++ eor.b #T_BG1_ENABLE | T_BG2_ENABLE
+  sta.w MainScreen
+_cgramDone:
   rep #$31
   rts
 
@@ -420,7 +442,9 @@ core.dma.flushQueue:
   tax
   dey
   bne -
+  sep #$20
   stz.w GLOBAL.currentDmaQueueSlot
+  stz.w GLOBAL.msuDmaPending
   plp
   rts
 
@@ -452,7 +476,9 @@ core.dma.resetHardware:
   dey
   bne -
 
+  sep #$20
   stz.w GLOBAL.currentDmaQueueSlot
+  stz.w GLOBAL.msuDmaPending
 
   plp
   rts

@@ -6,7 +6,7 @@
 .section "VideoMask"
 
   /**
-   * @param a<bool> pal/ntsc select (pal needs a bigger mask because vblank is shorter)
+   * @param a<bool> PAL/NTSC select, matching the video DMA interrupt line
    */
   METHOD init
   rep #$31

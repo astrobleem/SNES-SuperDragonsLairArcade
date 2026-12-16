@@ -9,8 +9,7 @@ The project uses a standard `make` based build system that orchestrates several 
 > [!WARNING]
 > **WLA-DX Version:** This project requires **WLA-DX 9.3** (wlalink 5.6). Pre-built binaries are included in `tools/wla-dx-9.5-svn/`. Version 9.4+ breaks the build due to changed branch reference handling that causes FIX_REFERENCES errors on code with long macro expansions.
 
-> [!WARNING]
-> **`make clean` deletes `data/chapters/`** — this wipes all extracted video frame data. If you have generated MSU-1 video frames, use `make` without `clean` to preserve them. A full re-extraction takes ~1 hour.
+Running `make clean` removes the build directory and generated include lists. It preserves extracted frames and audio under `data/chapters/`. Running `make` regenerates the event tables when the XML or prompt compiler changes.
 
 ### Core Tools
 1.  **WLA-DX 9.3 (Assembler/Linker):**
@@ -44,20 +43,12 @@ The game's FMV comes from **Daphne laserdisc emulator** rip files — 204 `.m2v`
 
 ### Full Regeneration Pipeline
 ```bash
-# 1. Export DirkSimple game.lua → XML events (resolves frame timing)
-wsl -e bash -c "cd <wsl-project-root> && python3 tools/lua_scene_exporter.py"
-
-# 2. Build ROM (converts XMLs → assembly, compiles)
-#    ROM output: build/SuperDragonsLairArcade.sfc + distribution/SuperDragonsLairArcade.sfc
-wsl -e bash -c "cd <wsl-project-root> && make clean && make"
-
-# 3. Generate MSU-1 data (extracts .m2v frames, converts tiles, packages .msu + .pcm)
-#    Output: build/*.msu + distribution/*.msu + distribution/*.pcm
-wsl -e bash -c "cd <wsl-project-root> && python3 tools/generate_msu_data.py --clean --workers 8"
+# From the project root under Linux or WSL, use the checked-in chapter XML.
+make clean && make
+python3 tools/generate_msu_data.py --clean --workers 8
 ```
 
-> [!IMPORTANT]
-> Step 2 (`make clean`) deletes `data/chapters/` which contains extracted video frames. Always run MSU generation (step 3) AFTER the final build, or use `make` without `clean`.
+The playable files go in `distribution/`. Exporting XML is only needed when updating events from Lua. The export command is `python3 tools/lua_scene_exporter.py --input data/game.lua --outfolder data/events`. It can overwrite XML edits.
 
 ### Re-encode existing frames
 
@@ -67,11 +58,34 @@ If `data/chapters/` already contains full-color `*.gfx_video.png` frames and cha
 uv run --with Pillow --with numpy python tools/generate_msu_data.py --skip-extract --skip-audio --workers 8
 ```
 
-The GUI equivalent is **All Scenes** with **Convert** and **Package** enabled and **Extract**, **Audio** and **Clean** unchecked. The new defaults are Tile-Aware, eight palettes, 512 tiles and no dithering. After conversion, use the new `distribution/SuperDragonsLairArcade.msu` with the existing ROM and audio. If the PNGs are missing or were extracted as indexed-color images, use the full regeneration pipeline above.
+The GUI equivalent is **All Scenes** with **Convert** and **Package** enabled and **Extract**, **Audio** and **Clean** unchecked. The new defaults are Tile-Aware, eight palettes, 512 tiles and no dithering. After conversion, use the new `distribution/SuperDragonsLairArcade.msu` with the rebuilt ROM and matching PCM tracks. If the PNGs are missing or were extracted as indexed-color images, use the full regeneration pipeline above.
 
 The first run replaces old conversions. Later runs reuse a chapter only when the encoder version, quality settings, frame list, file sizes and modification times match and the output files are present with valid sizes. To force a conversion from existing RGB frames, add `--clean` **together with** `--skip-extract --skip-audio`. Changing the scale mode or aspect ratio requires fresh extraction.
 
-Run the video tests from the project root with `python -m unittest discover -s tools -p "test_msu*.py" -v`. The tests use the three source panels in `docs/images/` and synthetic frames. No disc files are required.
+### Playback checks
+
+From the project root, run these tests with Python, NumPy, Pillow and tkinter. They use synthetic data and the source panels in `docs/images/`.
+
+```bash
+python3 -m unittest discover -s tools -p "test_*.py" -v
+python3 -m unittest converter.test_event_prompts -v
+```
+
+For a linked ROM, keep its matching `.sym` file and generated chapter tables. The optional integration checks use these dependencies.
+
+- [Snes9x](https://github.com/snes9xgit/snes9x/tree/e466fef5b122825090097eb78370638d554fd492) built with `make -C libretro`. The test opens a temporary MSU stream and silent tracks, selects each starting chapter in emulator RAM, then checks the on-screen sprites and button outcomes. It also checks all 160 rows, NTSC frame cadence and late moves across chapter boundaries.
+- [py65](https://github.com/mnaberez/py65/tree/f85723378a852b62d2580aec2eb5d7bd5d4111f6) and [py65816](https://github.com/tmr4/py65816/tree/530658b4fd848c69bfb2065f8e9bb5e70ef5d2a9) on `PYTHONPATH`. The CPU test runs the linked playback routines with simulated MSU registers, delayed interrupts, stalled reads and rejected transfers.
+
+```bash
+python3 tools/check_snes_prompts.py /path/to/snes9x/libretro/snes9x_libretro.so
+PYTHONPATH=/path/to/py65:/path/to/py65816 python3 tools/check_msu_runtime.py
+```
+
+### SD2SNES and FXPAK playback
+
+The ROM uses the same MSU frame format and chapter numbering. To isolate runtime changes, try the rebuilt ROM with the matching existing video and audio first. Then swap in the re-encoded MSU file. A missing or stalled audio track stays muted so video can continue. The ROM retries bad frame headers and reports persistent errors with a hexadecimal error code and program counter.
+
+One SD2SNES user reported that 64 KiB clusters worked where 16 KiB clusters failed. The ROM has no cluster-size check. The emulator tests cannot verify a particular card or firmware. For a hardware report, include the whole error screen, scene, cartridge, firmware, card model and cluster size.
 
 ### Frame Extraction Details
 Each `.m2v` segment is decoded with this ffmpeg filter chain (no seeking, no CUDA):
