@@ -10,13 +10,16 @@ import os
 import re
 import sys
 import glob
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import tkinter as tk
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from functools import lru_cache
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 from tkinter import simpledialog
@@ -71,6 +74,39 @@ SCENE_PREFIXES = {
 
 TARGET_FPS = 24000.0 / 1001.0  # ~23.976 fps
 EVENTS_DIR = PROJECT_ROOT / "data" / "events"
+
+# A clip and a single-frame preview can request the same expensive palette.
+_palette_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _preview_palette(sources, num_palettes, grayscale, palette_method):
+    from generate_msu_data import compute_chapter_palette
+    paths = [path for path, _ in sources]
+    return compute_chapter_palette(paths, num_palettes, grayscale, palette_method)
+
+
+def _render_preview(png_path, shared_paths, **options):
+    """Use the production encoder without changing the chapter's cached files."""
+    from generate_msu_data import convert_frame_superfamiconv
+    from preview import preview_frame_files
+
+    if shared_paths:
+        # The CLI can also replace extracted PNGs while the editor is open.
+        sources = tuple((path, os.stat(path).st_mtime_ns) for path in shared_paths)
+        with _palette_lock:
+            options["shared_palette"] = _preview_palette(
+                sources, options["num_palettes"], options["grayscale"],
+                options["palette_method"])
+
+    with tempfile.TemporaryDirectory() as directory:
+        base = os.path.join(directory, "preview")
+        shutil.copyfile(png_path, base + ".png")
+        ok, error = convert_frame_superfamiconv(base + ".png", **options)
+        if not ok:
+            raise RuntimeError(error)
+        return preview_frame_files(base + ".tiles", base + ".tilemap", base + ".palette")
+
 
 # Direction event colors for timeline strip and arrow overlay
 DIR_COLORS = {
@@ -314,6 +350,8 @@ class MSUGeneratorGUI:
         self._current_chapter_dir = None  # path to current chapter directory
         self._preview_path = None       # cached source PNG path for reconversion
         self._preview_timer = None      # debounce timer for quality changes
+        self._preview_request = None    # discard late results when scrubbing
+        self._preview_lock = threading.Lock()
         self._scrub_timer = None        # debounce timer for scrubber
         self._updating_controls = False  # suppress feedback loops
 
@@ -449,7 +487,7 @@ class MSUGeneratorGUI:
         qual_row1.pack(fill=tk.X)
 
         ttk.Label(qual_row1, text="Dithering:").pack(side=tk.LEFT)
-        self.dither_var = tk.StringVar(value="Floyd-Steinberg")
+        self.dither_var = tk.StringVar(value="None")
         dither_cb = ttk.Combobox(qual_row1, textvariable=self.dither_var, width=14,
                                  values=["None", "Floyd-Steinberg", "Ordered"],
                                  state="readonly")
@@ -618,7 +656,10 @@ class MSUGeneratorGUI:
         clean_cb = ttk.Checkbutton(row0, text="Clean (re-extract all)",
                                    variable=self.clean_var)
         clean_cb.pack(side=tk.LEFT)
-        Tooltip(clean_cb, "Delete existing extracted frames before re-extracting from .m2v")
+        Tooltip(clean_cb, "Delete existing extracted frames before re-extracting from .m2v.\n"
+                          "Leave unchecked to apply new quality settings to existing frames.")
+        ttk.Label(row0, text="Convert uses the current settings for all selected scenes.").pack(
+            side=tk.LEFT, padx=(16, 0))
 
         row1 = ttk.Frame(opt_frame)
         row1.pack(fill=tk.X)
@@ -633,7 +674,8 @@ class MSUGeneratorGUI:
                           ("Audio", self.phase_audio),
                           ("Convert", self.phase_convert),
                           ("Package", self.phase_package)]:
-            ttk.Checkbutton(row1, text=text, variable=var).pack(side=tk.LEFT, padx=(8, 0))
+            ttk.Checkbutton(row1, text=text, variable=var,
+                            command=self._validate_all).pack(side=tk.LEFT, padx=(8, 0))
 
         self.manifest_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(row1, text="Auto-manifest",
@@ -772,6 +814,8 @@ class MSUGeneratorGUI:
             ok = False
 
         # Check other prerequisites
+        if not self.phase_extract.get() and not self.phase_audio.get():
+            ok = True  # Existing PNGs and tiles don't need a Daphne installation.
         if not GENERATE_SCRIPT.exists():
             ok = False
         if not CHAPTERS_DIR.exists():
@@ -803,13 +847,7 @@ class MSUGeneratorGUI:
             args.append("--skip-package")
 
         # Quality settings
-        dither_map = {
-            "None": "none",
-            "Floyd-Steinberg": "floyd-steinberg",
-            "Ordered": "ordered",
-        }
-        dither_val = dither_map.get(self.dither_var.get(), "floyd-steinberg")
-        args += ["--dither", dither_val]
+        args += ["--dither", self._get_dither_method()]
 
         args += ["--palettes", self.palettes_var.get()]
         args += ["--max-tiles", self.max_tiles_var.get()]
@@ -871,6 +909,9 @@ class MSUGeneratorGUI:
                                  f"Run 'make' first to build the ROM and generate chapter data.")
             return
 
+        self._cancel_preview()
+        if self._clip_playing or self._clip_cancel is not None:
+            self._stop_clip()
         self.is_running = True
         self.cancelled = False
         self.start_time = time.time()
@@ -906,7 +947,7 @@ class MSUGeneratorGUI:
             self.process = subprocess.Popen(
                 args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 env=env, cwd=str(PROJECT_ROOT),
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
 
             for raw_line in self.process.stdout:
@@ -1239,6 +1280,7 @@ class MSUGeneratorGUI:
 
     def _clear_preview(self):
         """Clear preview canvases and reset scrubber."""
+        self._cancel_preview()
         if self._clip_playing or self._clip_cancel is not None:
             self._stop_clip()
         self._chapter_frames = []
@@ -1297,14 +1339,16 @@ class MSUGeneratorGUI:
     def _show_frame(self, idx):
         """Display source frame and SNES reconstruction for frame index."""
         self._scrub_timer = None
-        if idx < 0 or idx >= len(self._chapter_frames):
+        if (idx < 0 or idx >= len(self._chapter_frames)
+                or self._clip_playing or self._clip_cancel is not None):
             return
 
+        self._cancel_preview()
         png_path = self._chapter_frames[idx]
         self._preview_path = png_path
 
         try:
-            from PIL import Image, ImageTk
+            from PIL import Image
 
             # Source frame
             src_img = Image.open(png_path)
@@ -1313,20 +1357,8 @@ class MSUGeneratorGUI:
             # Draw direction arrow overlays on source canvas
             self._draw_event_overlay(idx)
 
-            # SNES reconstruction: check for existing tile data
-            base = png_path[:-4]  # remove .png
-            tile_file = base + ".tiles"
-            map_file = base + ".tilemap"
-            pal_file = base + ".palette"
-
-            if (os.path.isfile(tile_file) and os.path.isfile(map_file)
-                    and os.path.isfile(pal_file)):
-                from preview import preview_frame_files
-                snes_img = preview_frame_files(tile_file, map_file, pal_file)
-                self._display_on_canvas(self.snes_canvas, snes_img, "snes_photo")
-            else:
-                # No pre-converted data; run conversion in background
-                self._reconvert_preview()
+            # An existing conversion can have different quality settings.
+            self._reconvert_preview()
         except Exception as e:
             self._log(f"Preview error: {e}", tag="warn")
 
@@ -1359,7 +1391,7 @@ class MSUGeneratorGUI:
         """Map GUI dither string to CLI value."""
         mapping = {"None": "none", "Floyd-Steinberg": "floyd-steinberg",
                    "Ordered": "ordered"}
-        return mapping.get(self.dither_var.get(), "floyd-steinberg")
+        return mapping.get(self.dither_var.get(), "none")
 
     def _get_palettes(self):
         """Get current palette count as int."""
@@ -1396,10 +1428,31 @@ class MSUGeneratorGUI:
             seg.palette_method = self._get_palette_method()
             self._redraw_seg_canvas()
 
+        if self._clip_playing or self._clip_cancel is not None:
+            self._stop_clip()
+            self._show_frame(int(self.scrub_var.get()))
+            return
+
         # Debounce reconversion
+        self._cancel_preview()
+        self._preview_timer = self.root.after(300, self._reconvert_preview)
+
+    def _cancel_preview(self):
+        self._preview_request = None
         if self._preview_timer is not None:
             self.root.after_cancel(self._preview_timer)
-        self._preview_timer = self.root.after(300, self._reconvert_preview)
+            self._preview_timer = None
+
+    def _preview_settings(self):
+        """Snapshot the quality controls on the UI thread for either preview."""
+        return dict(
+            num_palettes=self._get_palettes(),
+            max_tiles=self._get_max_tiles(),
+            dither_method=self._get_dither_method(),
+            grayscale=self.grayscale_var.get(),
+            palette_method=self._get_palette_method(),
+            shared_paths=tuple(self._chapter_frames) if self.shared_palette_var.get() else (),
+        )
 
     def _reconvert_preview(self):
         """Re-convert the current preview frame with current quality settings."""
@@ -1410,36 +1463,29 @@ class MSUGeneratorGUI:
         if self.is_running:
             return
 
-        num_palettes = self._get_palettes()
-        max_tiles = self._get_max_tiles()
-        dither_method = self._get_dither_method()
-        grayscale = self.grayscale_var.get()
-        palette_method = self._get_palette_method()
-
-        if max_tiles < 1 or max_tiles > 512:
+        options = self._preview_settings()
+        self.snes_canvas.delete("all")
+        if not 1 <= options["num_palettes"] <= 8 or not 1 <= options["max_tiles"] <= 512:
             return
+        request = self._preview_request = object()
+
+        def _finish(image, error=None):
+            if self._preview_request is not request:
+                return
+            if image is None:
+                self._log(f"Preview failed: {error}", tag="error")
+            else:
+                self._display_on_canvas(self.snes_canvas, image, "snes_photo")
 
         def _convert():
             try:
-                from generate_msu_data import convert_frame_superfamiconv
-                from preview import preview_frame_files
-
-                ok, err = convert_frame_superfamiconv(
-                    preview_path,
-                    num_palettes=num_palettes,
-                    dither_method=dither_method,
-                    max_tiles=max_tiles,
-                    grayscale=grayscale,
-                    palette_method=palette_method,
-                )
-                if ok:
-                    base = preview_path[:-4]
-                    snes_img = preview_frame_files(
-                        base + ".tiles", base + ".tilemap", base + ".palette")
-                    self.root.after(0, self._display_on_canvas,
-                                    self.snes_canvas, snes_img, "snes_photo")
-            except Exception:
-                pass
+                with self._preview_lock:
+                    if self._preview_request is not request:
+                        return
+                    image = _render_preview(preview_path, **options)
+                self.root.after(0, _finish, image)
+            except Exception as exc:
+                self.root.after(0, _finish, None, str(exc))
 
         threading.Thread(target=_convert, daemon=True).start()
 
@@ -2079,6 +2125,7 @@ class MSUGeneratorGUI:
         """Start or stop the animated preview clip."""
         if self._clip_playing or self._clip_cancel is not None:
             self._stop_clip()
+            self._show_frame(int(self.scrub_var.get()))
         else:
             self._start_clip()
 
@@ -2096,12 +2143,14 @@ class MSUGeneratorGUI:
         frame_paths = self._chapter_frames[start_idx:end_idx]
         total = len(frame_paths)
 
-        # Capture quality settings
-        num_palettes = self._get_palettes()
-        max_tiles = self._get_max_tiles()
-        dither_method = self._get_dither_method()
-        grayscale = self.grayscale_var.get()
-        palette_method = self._get_palette_method()
+        options = self._preview_settings()
+        if not 1 <= options["num_palettes"] <= 8 or not 1 <= options["max_tiles"] <= 512:
+            return
+        self._cancel_preview()
+        try:
+            workers = max(1, int(self.workers_var.get()))
+        except (ValueError, tk.TclError):
+            workers = 4
 
         cancel = threading.Event()
         self._clip_cancel = cancel
@@ -2111,73 +2160,43 @@ class MSUGeneratorGUI:
         self.phase_label.configure(text="Rendering preview clip...")
         self.progress_var.set(0)
 
+        def _if_current(callback, *args):
+            if self._clip_cancel is cancel:
+                callback(*args)
+
         def _render():
             from concurrent.futures import ThreadPoolExecutor, as_completed
 
             results = [None] * total
-            done = [0]
 
             def convert_one(idx, png_path):
                 if cancel.is_set():
-                    return idx, None, None
-                try:
-                    from PIL import Image
-                    from generate_msu_data import convert_frame_superfamiconv
-                    from preview import preview_frame_files
-
-                    src = Image.open(png_path).copy()
-
-                    ok, err = convert_frame_superfamiconv(
-                        png_path,
-                        num_palettes=num_palettes,
-                        dither_method=dither_method,
-                        max_tiles=max_tiles,
-                        grayscale=grayscale,
-                        palette_method=palette_method,
-                    )
-                    if ok:
-                        base = png_path[:-4]
-                        snes = preview_frame_files(
-                            base + ".tiles", base + ".tilemap", base + ".palette")
-                    else:
-                        snes = src  # fallback
-                    return idx, src, snes
-                except Exception:
-                    return idx, None, None
-
-            try:
-                workers = max(1, int(self.workers_var.get()))
-            except (ValueError, tk.TclError):
-                workers = 4
+                    return
+                from PIL import Image
+                with Image.open(png_path) as image:
+                    src = image.copy()
+                return idx, src, _render_preview(png_path, **options)
 
             try:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     futures = {pool.submit(convert_one, i, p): i
                                for i, p in enumerate(frame_paths)}
-                    for future in as_completed(futures):
+                    for done, future in enumerate(as_completed(futures), 1):
                         if cancel.is_set():
                             pool.shutdown(wait=False, cancel_futures=True)
                             return
                         idx, src, snes = future.result()
-                        if src is not None:
-                            results[idx] = (src, snes)
-                        done[0] += 1
-                        pct = done[0] / total * 100
-                        self.root.after(0, self._clip_render_progress,
-                                        done[0], total, pct)
+                        results[idx] = (src, snes)
+                        self.root.after(0, _if_current, self._clip_render_progress,
+                                        done, total, done / total * 100)
 
-                if cancel.is_set():
-                    return
-
-                frames = [r for r in results if r is not None]
-                if frames:
-                    self.root.after(0, self._clip_play, frames)
+                self.root.after(0, _if_current, self._clip_play, results)
 
             except Exception as e:
-                self.root.after(0, self._log,
+                self.root.after(0, _if_current, self._log,
                                 f"Clip render failed: {e}", "error")
             finally:
-                self.root.after(0, self._clip_render_done)
+                self.root.after(0, _if_current, self._clip_render_done)
 
         threading.Thread(target=_render, daemon=True).start()
 
@@ -2314,6 +2333,7 @@ class MSUGeneratorGUI:
             self._load_segment_to_controls()
             self._redraw_seg_canvas()
             self._update_seg_info()
+            self._on_quality_changed()
 
     def _load_segment_to_controls(self):
         """Load selected segment's settings into the quality widgets."""
@@ -2329,7 +2349,7 @@ class MSUGeneratorGUI:
                 "floyd-steinberg": "Floyd-Steinberg",
                 "ordered": "Ordered",
             }
-            self.dither_var.set(dither_map.get(seg.dither_method, "Floyd-Steinberg"))
+            self.dither_var.set(dither_map.get(seg.dither_method, "None"))
             self.palettes_var.set(str(seg.num_palettes))
             self.max_tiles_var.set(str(seg.max_tiles))
             self.grayscale_var.set(seg.grayscale)
@@ -2427,10 +2447,12 @@ class MSUGeneratorGUI:
                 loaded.update_duration(duration)
 
             self._segment_list = loaded
-            self._selected_segment_idx = 0
+            self._selected_segment_idx = loaded.segment_index_for_time(
+                int(self.scrub_var.get()) / TARGET_FPS)
             self._load_segment_to_controls()
             self._redraw_seg_canvas()
             self._update_seg_info()
+            self._on_quality_changed()
             self.split_btn.configure(state=tk.NORMAL if self._chapter_frames else tk.DISABLED)
             self.save_seg_btn.configure(state=tk.NORMAL)
             self._log(f"Loaded {len(loaded)} segment(s) from {Path(path).name}",

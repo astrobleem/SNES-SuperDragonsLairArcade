@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """
-generate_msu_data.py - Generate MSU-1 .msu video data file from dl_arcade.mp4
+Build MSU-1 video from Daphne .m2v segments or cached RGB frames.
 
-Pipeline:
-1. Parse chapter XMLs for timing info
-2. Extract video frames from MP4 per chapter (ffmpeg with CUDA GPU accel)
-3. Convert frames to SNES tiles/tilemap/palette (superfamiconv)
-   - Each 256x160 frame produces up to 640 unique 8x8 tiles, but SNES VRAM
-     budget is 512 at 4BPP. reduce_tiles() merges the most visually
-     similar pairs using RGB-space L2 distance with a global greedy algorithm.
-4. Package into .msu file (msu1blockwriter.py)
+Each 256x160 frame has 640 tile positions. Fit eight 4bpp sub-palettes,
+then reduce to at most 512 stored patterns for the two SNES DMA transfers.
+The .msu format, chapter timing and audio are unchanged.
 
 Usage (from project root, in WSL or Windows):
   python3 tools/generate_msu_data.py [--workers N] [--chapter NAME] [--skip-extract] [--skip-convert] [--skip-package]
@@ -18,11 +13,8 @@ Usage (from project root, in WSL or Windows):
 import os
 import sys
 
-# CRITICAL: Set BLAS to single-threaded BEFORE importing numpy.
-# reduce_tiles() uses numpy matrix multiplication (pixels @ pixels.T) which calls
-# multi-threaded BLAS internally. When multiple Python threads in ThreadPoolExecutor
-# call BLAS concurrently, the shared BLAS thread pool corrupts results. This caused
-# 63% of video frames to have scrambled tilemaps.
+# Each worker scores many small matrices. Keep BLAS single-threaded to avoid
+# oversubscription and the corrupted tilemaps seen with concurrent BLAS pools.
 os.environ['OPENBLAS_NUM_THREADS'] = '1'
 os.environ['MKL_NUM_THREADS'] = '1'
 os.environ['OMP_NUM_THREADS'] = '1'
@@ -35,9 +27,12 @@ import glob
 import argparse
 import shutil
 import struct
-import math
+import json
+from pathlib import Path
 import numpy as np
 from PIL import Image
+from tiledpalettequant import (RGB_WEIGHTS, color_distances, fit_tile_palettes,
+                               map_tiles, palette_colors)
 
 # ---------- Configuration ----------
 from paths import PROJECT_ROOT, BUILD_DIR, TOOLS_DIR, DISTRIBUTION, DAPHNE_FRAMEFILE, DAPHNE_CONTENT, FFMPEG
@@ -45,7 +40,6 @@ from paths import PROJECT_ROOT, BUILD_DIR, TOOLS_DIR, DISTRIBUTION, DAPHNE_FRAME
 PROJECT_DIR = str(PROJECT_ROOT)
 EVENTS_DIR = os.path.join(PROJECT_DIR, 'data', 'events')
 CHAPTERS_DIR = os.path.join(PROJECT_DIR, 'data', 'chapters')
-SUPERFAMICONV = os.path.join(str(TOOLS_DIR), 'superfamiconv', 'superfamiconv.exe')
 MSU_WRITER = os.path.join(str(TOOLS_DIR), 'msu1blockwriter.py')
 DRAGON_ROAR_PCM = os.path.join(PROJECT_DIR, 'data', 'sounds', 'SuperDragonsLairArcade-900.pcm')
 
@@ -63,7 +57,7 @@ TILEMAP_TARGET_SIZE = 1280  # 32x20 tiles * 2 bytes per entry
 DITHER_NONE = 'none'
 DITHER_FLOYD_STEINBERG = 'floyd-steinberg'
 DITHER_ORDERED = 'ordered'
-DEFAULT_DITHER = DITHER_FLOYD_STEINBERG
+DEFAULT_DITHER = DITHER_NONE
 
 # 4x4 Bayer threshold matrix normalized to BGR555 quantization step (~+-4.1 in RGB-255 space)
 _BAYER_4x4 = np.array([
@@ -72,7 +66,7 @@ _BAYER_4x4 = np.array([
     [ 3, 11,  1,  9],
     [15,  7, 13,  5],
 ], dtype=np.float32)
-_BAYER_4x4_SCALED = (_BAYER_4x4 / 16.0 - 0.5) * (255.0 / 31.0)
+_BAYER_4x4_SCALED = ((_BAYER_4x4 + 0.5) / 16.0 - 0.5) * (255.0 / 31.0)
 
 # Scale mode constants for frame extraction
 SCALE_STRETCH = 'stretch'
@@ -338,6 +332,7 @@ def extract_chapter_frames_from_segment(chapter_info, chapter_dir, segments,
         ffmpeg_path, '-y',
         '-i', video_path,
         '-vf', filter_str,
+        '-pix_fmt', 'rgb24',
         '-f', 'image2',
         out_pattern
     ]
@@ -430,7 +425,7 @@ def extract_chapter_audio_from_segment(chapter_info, chapter_dir, segments):
 
 # ---------- Tile Conversion ----------
 def pad_tilemap(tilemap_file):
-    """Pad tilemap to 32x32 (2048 bytes) for SNES compatibility."""
+    """Pad tilemap to 32x20 (1280 bytes) for SNES compatibility."""
     with open(tilemap_file, 'rb') as f:
         data = f.read()
     if len(data) < TILEMAP_TARGET_SIZE:
@@ -439,7 +434,7 @@ def pad_tilemap(tilemap_file):
             f.write(b'\x00' * (TILEMAP_TARGET_SIZE - len(data)))
 
 def read_snes_palette(palette_file):
-    """Read SNES BGR555 palette file and return (16, 3) float32 RGB array.
+    """Read a SNES BGR555 palette file as an (N, 3) float32 RGB array.
 
     SNES color format: 0BBBBBGG GGGRRRRR (little-endian 16-bit)
     Returns RGB values scaled to 0.0-255.0 for distance computation.
@@ -522,582 +517,143 @@ def simple_kmeans(data, k, max_iter=20):
     return labels, centers
 
 
-def compute_shared_palette(png_paths, num_palettes=PALETTES, grayscale=False):
-    """Compute a shared palette from multiple frames for temporal stability.
-
-    Samples colors and tile means from all provided frames, then builds
-    sub-palettes that work well across all of them. This prevents palette
-    shifts between frames, reducing dither "swimming".
-
-    Args:
-        png_paths: List of PNG file paths to sample from
-        num_palettes: Number of sub-palettes
-        grayscale: If True, convert frames to grayscale before sampling
-
-    Returns:
-        List of sub-palettes, each a list of 16 BGR555 values (color 0 = 0x0000)
-    """
-    all_tile_means = []
-    all_tile_bgr555 = []
-
-    for path in png_paths:
-        img = Image.open(path).convert('RGB')
+def _load_rgb(png_path, grayscale):
+    with Image.open(png_path) as image:
         if grayscale:
-            img = img.convert('L').convert('RGB')
-        rgb = np.array(img, dtype=np.float32)
-        H, W = rgb.shape[:2]
-        tiles_h, tiles_w = H // 8, W // 8
-
-        rgb5 = np.round(rgb * 31.0 / 255.0).clip(0, 31).astype(np.uint8)
-        rgb_q = rgb5.astype(np.float32) * (255.0 / 31.0)
-
-        tile_blocks = rgb_q.reshape(tiles_h, 8, tiles_w, 8, 3).transpose(0, 2, 1, 3, 4)
-        tile_means = tile_blocks.mean(axis=(2, 3))
-
-        for tr in range(tiles_h):
-            for tc in range(tiles_w):
-                all_tile_means.append(tile_means[tr, tc])
-                block = rgb5[tr * 8:(tr + 1) * 8, tc * 8:(tc + 1) * 8]
-                bgr_set = set()
-                for y in range(8):
-                    for x in range(8):
-                        r5, g5, b5 = int(block[y, x, 0]), int(block[y, x, 1]), int(block[y, x, 2])
-                        bgr = r5 | (g5 << 5) | (b5 << 10)
-                        bgr_set.add(bgr)
-                all_tile_bgr555.append(bgr_set)
-
-    all_tile_means = np.array(all_tile_means, dtype=np.float32)
-
-    labels, _centers = simple_kmeans(all_tile_means, num_palettes)
-
-    sub_palettes = []
-    for p in range(num_palettes):
-        mask = labels == p
-        tile_indices = np.where(mask)[0]
-
-        bgr555_set = set()
-        for ti in tile_indices:
-            bgr555_set.update(all_tile_bgr555[ti])
-        bgr555_set.discard(0)
-
-        if len(bgr555_set) <= 15:
-            colors = sorted(bgr555_set)
-        else:
-            unique_list = sorted(bgr555_set)
-            unique_rgb = np.array([bgr555_to_rgb_float(c) for c in unique_list], dtype=np.float32)
-            clabels, ccenters = simple_kmeans(unique_rgb, 15)
-            colors = []
-            for c in ccenters:
-                colors.append(rgb_to_bgr555(int(round(c[0])), int(round(c[1])), int(round(c[2]))))
-            colors = sorted(set(colors))
-            if 0 in colors:
-                colors.remove(0)
-            colors = colors[:15]
-
-        full_palette = [0] + colors
-        while len(full_palette) < 16:
-            full_palette.append(0)
-        sub_palettes.append(full_palette)
-
-    return sub_palettes
+            image = image.convert('L')
+        return np.array(image.convert('RGB'), dtype=np.float32)
 
 
-def _smooth_tile_assignments(tile_labels, palettes, snes_tiles,
-                             tiles_h, tiles_w,
-                             max_error_ratio=math.e, max_iterations=3):
-    """Spatially smooth tile-to-palette assignments to reduce boundary artifacts.
-
-    For each tile, if a majority of its 4-connected neighbors use a different
-    palette and switching has acceptable quantization error cost, reassign it.
-    This eliminates visible 8x8 block artifacts in smooth gradient regions
-    where adjacent tiles land on different sub-palettes.
-
-    Args:
-        tile_labels: (tiles_h, tiles_w) int, current palette assignments
-        palettes: list of num_palettes lists of 16 BGR555 values (index 0 = transparent)
-        snes_tiles: (n_tiles, 8, 8) uint16 BGR555 pixel data
-        tiles_h, tiles_w: grid dimensions
-        max_error_ratio: maximum allowed error increase per tile (1.15 = 15%)
-        max_iterations: maximum smoothing iterations
-
-    Returns:
-        (tiles_h, tiles_w) int array of smoothed palette assignments
-    """
-    n_tiles = tiles_h * tiles_w
-    num_palettes = len(palettes)
-
-    # Precompute full (n_tiles, num_palettes) error matrix — fully vectorized.
-    # For each palette, compute weighted quantization error for ALL tiles at once.
-    # Pixel data: (n_tiles, 64) uint16 BGR555 values
-    pixels = snes_tiles.reshape(n_tiles, 64).astype(np.int32)
-    px_r = (pixels & 0x1F).astype(np.float64)           # (n_tiles, 64)
-    px_g = ((pixels >> 5) & 0x1F).astype(np.float64)
-    px_b = ((pixels >> 10) & 0x1F).astype(np.float64)
-
-    error_matrix = np.zeros((n_tiles, num_palettes), dtype=np.float64)
-    for p in range(num_palettes):
-        bgr = np.array(palettes[p][1:], dtype=np.int32)  # skip transparent
-        pr = (bgr & 0x1F).astype(np.float64)             # (15,)
-        pg = ((bgr >> 5) & 0x1F).astype(np.float64)
-        pb = ((bgr >> 10) & 0x1F).astype(np.float64)
-        # Distance from each pixel to each palette color: (n_tiles, 64, 15)
-        dr = px_r[:, :, None] - pr[None, None, :]
-        dg = px_g[:, :, None] - pg[None, None, :]
-        db = px_b[:, :, None] - pb[None, None, :]
-        dist = 2.0 * dr * dr + 4.0 * dg * dg + db * db
-        # Min distance per pixel, then mean across tile (equal weight per pixel)
-        error_matrix[:, p] = dist.min(axis=2).mean(axis=1)
-
-    labels = tile_labels.copy()
-
-    for iteration in range(max_iterations):
-        changed = 0
-        for r in range(tiles_h):
-            for c in range(tiles_w):
-                current_pal = labels[r, c]
-                idx = r * tiles_w + c
-
-                # Collect 4-connected neighbor palettes
-                neighbor_pals = []
-                if r > 0:           neighbor_pals.append(labels[r - 1, c])
-                if r < tiles_h - 1: neighbor_pals.append(labels[r + 1, c])
-                if c > 0:           neighbor_pals.append(labels[r, c - 1])
-                if c < tiles_w - 1: neighbor_pals.append(labels[r, c + 1])
-
-                if not neighbor_pals:
-                    continue
-
-                # Find majority neighbor palette
-                counts = {}
-                for p in neighbor_pals:
-                    counts[p] = counts.get(p, 0) + 1
-                majority_pal = max(counts, key=counts.get)
-                majority_count = counts[majority_pal]
-
-                if majority_pal == current_pal or majority_count < 2:
-                    continue
-
-                # Check error ratio from precomputed matrix
-                current_error = error_matrix[idx, current_pal]
-                alt_error = error_matrix[idx, majority_pal]
-
-                if current_error > 0 and alt_error / current_error <= max_error_ratio:
-                    labels[r, c] = majority_pal
-                    changed += 1
-
-        if changed == 0:
-            break
-
-    return labels
+def _rgb_tiles(rgb):
+    """Keep fractional precision until palette entries are written to CGRAM."""
+    h, w = rgb.shape[:2]
+    if h % 8 or w % 8:
+        raise ValueError(f'Frame size {w}x{h} is not aligned to 8x8 tiles')
+    tiles = rgb.reshape(h // 8, 8, w // 8, 8, 3).transpose(0, 2, 1, 3, 4)
+    return tiles.reshape(-1, 64, 3) * (31.0 / 255.0)
 
 
-def tileaware_palette_generate(rgb5, tiles_h, tiles_w, num_palettes):
-    """Generate sub-palettes using tile-aware iterative optimization.
+def _fit_palettes(tiles, num_palettes, method):
+    labels = None
+    if method == 'kmeans':
+        labels, _ = simple_kmeans(tiles.mean(axis=1), num_palettes)
+    elif method != 'tileaware':
+        raise ValueError(f'Unknown palette method {method}')
+    return fit_tile_palettes(tiles, num_palettes, initial_labels=labels)
 
-    Converts the BGR555-quantized image into tiles and calls
-    tiledpalettequant's build_palettes_tileaware() for joint tile-palette
-    assignment and palette color optimization.
 
-    Args:
-        rgb5: (H, W, 3) uint8 array of 5-bit RGB components
-        tiles_h, tiles_w: tile grid dimensions
-        num_palettes: number of sub-palettes
-
-    Returns:
-        (sub_palettes, tile_labels):
-            sub_palettes: list of num_palettes lists of 16 BGR555 values
-            tile_labels: (tiles_h, tiles_w) int array of palette assignments
-    """
-    from tiledpalettequant import build_palettes_tileaware
-
-    # Build BGR555 uint16 pixel grid
-    bgr_pixels = (rgb5[:, :, 0].astype(np.uint16) |
-                  (rgb5[:, :, 1].astype(np.uint16) << 5) |
-                  (rgb5[:, :, 2].astype(np.uint16) << 10))
-
-    # Reshape into (n_tiles, 8, 8) tiles
-    snes_tiles = bgr_pixels.reshape(tiles_h, 8, tiles_w, 8).transpose(0, 2, 1, 3)
-    snes_tiles = snes_tiles.reshape(-1, 8, 8)
-
-    palettes, _indexed_tiles, tile_pal_ids = build_palettes_tileaware(
-        snes_tiles,
-        num_palettes=num_palettes,
-        colors_per_palette=16,
-        trans_color=0x0000,
-    )
-
-    tile_labels = tile_pal_ids.reshape(tiles_h, tiles_w).astype(int)
-
-    # Spatial smoothing: reduce palette boundary artifacts in gradient regions
-    tile_labels = _smooth_tile_assignments(
-        tile_labels, palettes, snes_tiles, tiles_h, tiles_w)
-
-    return palettes, tile_labels
+def compute_shared_palette(png_paths, num_palettes=PALETTES, grayscale=False,
+                           palette_method='kmeans'):
+    """Learn one set of colors from the sampled frames, retaining pixel counts."""
+    tiles = np.concatenate([_rgb_tiles(_load_rgb(path, grayscale)) for path in png_paths])
+    return _fit_palettes(tiles, num_palettes, palette_method)
 
 
 def compute_shared_palette_tileaware(png_paths, num_palettes=PALETTES, grayscale=False):
-    """Compute a shared palette using tile-aware optimization across multiple frames.
+    return compute_shared_palette(png_paths, num_palettes, grayscale, 'tileaware')
 
-    Loads sampled frames, converts to BGR555 tiles, concatenates all tiles,
-    and runs tiledpalettequant's joint optimization on the combined set.
 
-    Args:
-        png_paths: List of PNG file paths to sample from
-        num_palettes: Number of sub-palettes
-        grayscale: If True, convert frames to grayscale
+def _floyd_steinberg(rgb, labels, palettes):
+    """Diffuse within palette boundaries. Limit residuals from out-of-gamut colors."""
+    height, width = rgb.shape[:2]
+    pixels = rgb * (31.0 / 255.0)
+    colors = palette_colors(palettes)
+    output = np.empty((height, width), dtype=np.uint8)
+    pal_map = labels.repeat(8, axis=0).repeat(8, axis=1)
+    # Each of the four diffusion destinations has a larger x + 2*y. Pixels on
+    # the same diagonal can therefore be processed together without races.
+    for diagonal in range(width + 2 * (height - 1)):
+        y = np.arange(max(0, (diagonal - width + 2) // 2), min(height, diagonal // 2 + 1))
+        x = diagonal - 2 * y
+        p = pal_map[y, x]
+        candidates = colors[p]
+        delta = pixels[y, x, None, :] - candidates
+        nearest = np.sum(delta * delta * RGB_WEIGHTS, axis=2).argmin(axis=1)
+        output[y, x] = nearest + 1
+        # Otherwise one missing hue can cause a long trail of unrelated dots.
+        error = delta[np.arange(len(x)), nearest].clip(-1.5, 1.5)
+        for dx, dy, weight in ((1, 0, 7), (-1, 1, 3), (0, 1, 5), (1, 1, 1)):
+            xx, yy = x + dx, y + dy
+            valid = (xx >= 0) & (xx < width) & (yy < height)
+            same = pal_map[yy[valid], xx[valid]] == p[valid]
+            destinations = np.flatnonzero(valid)[same]
+            pixels[yy[destinations], xx[destinations]] += error[destinations] * (weight / 16.0)
+    return output
 
-    Returns:
-        List of sub-palettes, each a list of 16 BGR555 values (color 0 = 0x0000)
-    """
-    from tiledpalettequant import build_palettes_tileaware
 
-    all_tiles = []
-    for path in png_paths:
-        img = Image.open(path).convert('RGB')
-        if grayscale:
-            img = img.convert('L').convert('RGB')
-        rgb = np.array(img, dtype=np.float32)
-        H, W = rgb.shape[:2]
-        tiles_h, tiles_w = H // 8, W // 8
+def _map_pixels(rgb, tiles, palettes, dither_method):
+    height, width = rgb.shape[:2]
+    # Cluster numbers from another frame have no relation to palette IDs.
+    # Score every palette using the original pixels and its actual opaque colors.
+    indices, labels = map_tiles(tiles, palettes)
+    grid = labels.reshape(height // 8, width // 8)
+    if dither_method == DITHER_FLOYD_STEINBERG:
+        return _floyd_steinberg(rgb, grid, palettes), grid
+    if dither_method == DITHER_ORDERED:
+        # Center the pattern on the original RGB, before 5-bit rounding.
+        pattern = np.tile(_BAYER_4x4_SCALED, (2, 2)).reshape(64, 1)
+        shifted = (tiles + pattern * (31.0 / 255.0)).clip(0, 31)
+        for p, colors in enumerate(palette_colors(palettes)):
+            mask = labels == p
+            distances = color_distances(shifted[mask].reshape(-1, 3), colors)
+            indices[mask] = distances.argmin(axis=1).reshape(-1, 64) + 1
+    elif dither_method != DITHER_NONE:
+        raise ValueError(f'Unknown dither method {dither_method}')
+    blocks = indices.reshape(height // 8, width // 8, 8, 8)
+    return blocks.transpose(0, 2, 1, 3).reshape(height, width), grid
 
-        rgb5 = np.round(rgb * 31.0 / 255.0).clip(0, 31).astype(np.uint8)
-        bgr_pixels = (rgb5[:, :, 0].astype(np.uint16) |
-                      (rgb5[:, :, 1].astype(np.uint16) << 5) |
-                      (rgb5[:, :, 2].astype(np.uint16) << 10))
-        tiles = bgr_pixels.reshape(tiles_h, 8, tiles_w, 8).transpose(0, 2, 1, 3)
-        tiles = tiles.reshape(-1, 8, 8)
-        all_tiles.append(tiles)
 
-    combined = np.concatenate(all_tiles, axis=0)
-
-    palettes, _indexed_tiles, _tile_pal_ids = build_palettes_tileaware(
-        combined,
-        num_palettes=num_palettes,
-        colors_per_palette=16,
-        trans_color=0x0000,
-    )
-
-    return palettes
+def _orientations(blocks):
+    """Yield 8x8 blocks in SNES order (bit 14 horizontal, bit 15 vertical)."""
+    yield blocks
+    yield blocks[:, :, ::-1]
+    yield blocks[:, ::-1]
+    yield blocks[:, ::-1, ::-1]
 
 
 def encode_tiles_4bpp(pixel_indices, tile_palettes, width, height):
-    """Encode pixel index grid to SNES 4BPP tile data + tilemap.
+    """Encode 4bpp tiles, sharing exact and mirrored patterns across palettes."""
+    tiles = pixel_indices.reshape(height // 8, 8, width // 8, 8)
+    tiles = tiles.transpose(0, 2, 1, 3).reshape(-1, 8, 8)
+    tilemap = np.asarray(tile_palettes, dtype='<u2').ravel() << 10
+    lookup = {}
+    unique = []
+    for i, tile in enumerate(tiles):
+        key = tile.tobytes()
+        if key not in lookup:
+            index = len(unique)
+            unique.append(tile)
+            for flip, variant in enumerate(_orientations(tile[None])):
+                lookup.setdefault(variant.tobytes(), index | (flip << 14))
+        tilemap[i] |= lookup[key]
 
-    pixel_indices: (H, W) uint8, values 0-15 (local to each tile's sub-palette)
-    tile_palettes: (tiles_h, tiles_w) uint8, sub-palette number per tile
-    Returns: (tile_data_bytes, tilemap_bytes)
-    """
-    tiles_h = height // 8
-    tiles_w = width // 8
-
-    # Reshape into tiles: (tiles_h, tiles_w, 8, 8)
-    tiles = pixel_indices.reshape(tiles_h, 8, tiles_w, 8)
-    tiles = tiles.transpose(0, 2, 1, 3)
-
-    tile_dict = {}
-    tile_data_list = []
-    tilemap = np.zeros(tiles_h * tiles_w, dtype=np.uint16)
-
-    for tr in range(tiles_h):
-        for tc in range(tiles_w):
-            tile = tiles[tr, tc]  # (8, 8) uint8
-
-            # Encode SNES 4BPP bitplane format
-            encoded = bytearray(32)
-            for row in range(8):
-                bp0 = bp1 = bp2 = bp3 = 0
-                for px in range(8):
-                    idx = int(tile[row, px])
-                    bit = 7 - px
-                    bp0 |= ((idx >> 0) & 1) << bit
-                    bp1 |= ((idx >> 1) & 1) << bit
-                    bp2 |= ((idx >> 2) & 1) << bit
-                    bp3 |= ((idx >> 3) & 1) << bit
-                encoded[2 * row] = bp0
-                encoded[2 * row + 1] = bp1
-                encoded[16 + 2 * row] = bp2
-                encoded[16 + 2 * row + 1] = bp3
-
-            encoded_bytes = bytes(encoded)
-            if encoded_bytes not in tile_dict:
-                tile_dict[encoded_bytes] = len(tile_data_list)
-                tile_data_list.append(encoded_bytes)
-
-            tile_idx = tile_dict[encoded_bytes]
-            pal_num = int(tile_palettes[tr, tc])
-            tilemap[tr * tiles_w + tc] = tile_idx | (pal_num << 10)
-
-    tile_data = b''.join(tile_data_list)
-    tilemap_bytes = tilemap.astype('<u2').tobytes()
-    return tile_data, tilemap_bytes
+    # Two pairs of planes, interleaved per scanline, most significant bit first.
+    planes = np.asarray(unique)[:, :, None, :] >> np.arange(4, dtype=np.uint8)[None, :, None]
+    packed = np.packbits(planes & 1, axis=-1).reshape(-1, 8, 2, 2)
+    return packed.transpose(0, 2, 1, 3).tobytes(), tilemap.astype('<u2').tobytes()
 
 
 def per_tile_palette_optimize(png_path, pal_file, tile_file, map_file,
-                              num_palettes=PALETTES,
-                              dither_method=DEFAULT_DITHER,
+                              num_palettes=PALETTES, dither_method=DEFAULT_DITHER,
                               grayscale=False, shared_palette=None,
-                              palette_method='kmeans'):
-    """Convert full-color PNG to SNES tiles with sub-palettes + dithering.
+                              palette_method='tileaware'):
+    """Encode full-color PNG pixels, returning the RGB source for tile reduction."""
+    if not 1 <= num_palettes <= PALETTES:
+        raise ValueError(f'Expected 1..{PALETTES} palettes')
+    rgb = _load_rgb(png_path, grayscale)
+    tiles = _rgb_tiles(rgb)
+    palettes = shared_palette
+    if palettes is None:
+        palettes = _fit_palettes(tiles, num_palettes, palette_method)
+    elif np.shape(palettes) != (num_palettes, 16):
+        raise ValueError('Shared palette must contain 16 colors per sub-palette')
 
-    Algorithm:
-    1. Load PNG, quantize pixels to BGR555 color space
-    2. Cluster 8x8 tiles into groups by mean color (K-means)
-    3. Build 15-color sub-palettes per cluster (color 0 reserved = $0000)
-    4. Build BGR555 lookup tables for O(1) nearest-color per sub-palette
-    5. Dithering across entire image (none, ordered, or Floyd-Steinberg)
-    6. Encode to SNES 4BPP tiles + tilemap + palette
-
-    Args:
-        num_palettes: Number of sub-palettes (default: 8)
-        dither_method: DITHER_NONE, DITHER_ORDERED, or DITHER_FLOYD_STEINBERG
-        grayscale: If True, convert image to grayscale before processing
-        shared_palette: Pre-computed sub-palettes (list of lists of BGR555 values).
-            If provided, skip per-frame palette building and use these instead.
-    """
-    img = Image.open(png_path).convert('RGB')
-    if grayscale:
-        img = img.convert('L').convert('RGB')
-    rgb = np.array(img, dtype=np.float32)  # (H, W, 3)
-    H, W = rgb.shape[:2]
-    tiles_h, tiles_w = H // 8, W // 8
-
-    # Quantize to BGR555 (what SNES can actually display)
-    rgb5 = np.round(rgb * 31.0 / 255.0).clip(0, 31).astype(np.uint8)  # (H, W, 3) 5-bit
-    rgb_q = rgb5.astype(np.float32) * (255.0 / 31.0)  # back to float for processing
-
-    # Build sub-palettes and tile-to-palette assignments
-    sub_palettes = []
-    sub_palette_rgb = np.zeros((num_palettes, 16, 3), dtype=np.float32)
-
-    if shared_palette is not None:
-        # Shared palette takes priority over palette_method — assignment only
-        # Per-tile mean colors for clustering (tile assignment)
-        tile_blocks = rgb_q.reshape(tiles_h, 8, tiles_w, 8, 3).transpose(0, 2, 1, 3, 4)
-        tile_means = tile_blocks.mean(axis=(2, 3))
-        flat_means = tile_means.reshape(-1, 3)
-        labels, _centers = simple_kmeans(flat_means, num_palettes)
-        tile_labels = labels.reshape(tiles_h, tiles_w)
-
-        for p in range(num_palettes):
-            if p < len(shared_palette):
-                sub_palettes.append(list(shared_palette[p]))
-            else:
-                sub_palettes.append([0] * 16)
-            for ci, bgr in enumerate(sub_palettes[p]):
-                sub_palette_rgb[p, ci] = bgr555_to_rgb_float(bgr)
-
-    elif palette_method == 'tileaware':
-        # Tile-aware joint optimization of palette colors + tile assignment
-        sub_palettes, tile_labels = tileaware_palette_generate(
-            rgb5, tiles_h, tiles_w, num_palettes)
-        for p in range(num_palettes):
-            for ci, bgr in enumerate(sub_palettes[p]):
-                sub_palette_rgb[p, ci] = bgr555_to_rgb_float(bgr)
-
-    else:
-        # K-means: cluster tiles by mean color, then reduce colors per cluster
-        tile_blocks = rgb_q.reshape(tiles_h, 8, tiles_w, 8, 3).transpose(0, 2, 1, 3, 4)
-        tile_means = tile_blocks.mean(axis=(2, 3))
-        flat_means = tile_means.reshape(-1, 3)
-        labels, _centers = simple_kmeans(flat_means, num_palettes)
-        tile_labels = labels.reshape(tiles_h, tiles_w)
-
-        for p in range(num_palettes):
-            mask = tile_labels == p
-            positions = np.argwhere(mask)
-
-            bgr555_set = set()
-            for tr, tc in positions:
-                block = rgb5[tr * 8:(tr + 1) * 8, tc * 8:(tc + 1) * 8]  # (8,8,3) uint8
-                for y in range(8):
-                    for x in range(8):
-                        r5, g5, b5 = int(block[y, x, 0]), int(block[y, x, 1]), int(block[y, x, 2])
-                        bgr = r5 | (g5 << 5) | (b5 << 10)
-                        bgr555_set.add(bgr)
-
-            bgr555_set.discard(0)  # color 0 is reserved (transparent/black)
-
-            if len(bgr555_set) <= 15:
-                colors = sorted(bgr555_set)
-            else:
-                # K-means reduction to 15 representative colors
-                unique_list = sorted(bgr555_set)
-                unique_rgb = np.array([bgr555_to_rgb_float(c) for c in unique_list], dtype=np.float32)
-                clabels, ccenters = simple_kmeans(unique_rgb, 15)
-                colors = []
-                for c in ccenters:
-                    colors.append(rgb_to_bgr555(int(round(c[0])), int(round(c[1])), int(round(c[2]))))
-                # Deduplicate (rounding might produce duplicates)
-                colors = sorted(set(colors))
-                if 0 in colors:
-                    colors.remove(0)
-                colors = colors[:15]
-
-            full_palette = [0] + colors
-            while len(full_palette) < 16:
-                full_palette.append(0)
-            sub_palettes.append(full_palette)
-
-            for ci, bgr in enumerate(full_palette):
-                sub_palette_rgb[p, ci] = bgr555_to_rgb_float(bgr)
-
-    # Build BGR555 LUTs for O(1) nearest-color lookup per sub-palette
-    all_bgr = np.arange(32768, dtype=np.uint16)
-    all_r = (all_bgr & 0x1F).astype(np.float32) * (255.0 / 31.0)
-    all_g = ((all_bgr >> 5) & 0x1F).astype(np.float32) * (255.0 / 31.0)
-    all_b = ((all_bgr >> 10) & 0x1F).astype(np.float32) * (255.0 / 31.0)
-    all_rgb_lut = np.stack([all_r, all_g, all_b], axis=1)  # (32768, 3)
-
-    lut_index = np.zeros((num_palettes, 32768), dtype=np.uint8)
-    lut_rgb = np.zeros((num_palettes, 32768, 3), dtype=np.float32)
-
-    for p in range(num_palettes):
-        pal_rgb = sub_palette_rgb[p]  # (16, 3)
-        diffs = all_rgb_lut[:, None, :] - pal_rgb[None, :, :]  # (32768, 16, 3)
-        dists = np.sum(diffs * diffs, axis=2)  # (32768, 16)
-        nearest = np.argmin(dists, axis=1)
-        lut_index[p] = nearest.astype(np.uint8)
-        lut_rgb[p] = pal_rgb[nearest]
-
-    # Dithering dispatch
-    output = np.zeros((H, W), dtype=np.uint8)
-
-    if dither_method == DITHER_NONE:
-        # Vectorized nearest-color lookup, no error diffusion
-        bgr_grid = (rgb5[:, :, 0].astype(np.uint16) |
-                    (rgb5[:, :, 1].astype(np.uint16) << 5) |
-                    (rgb5[:, :, 2].astype(np.uint16) << 10))
-        tile_pal_map = np.repeat(np.repeat(tile_labels, 8, axis=0), 8, axis=1)
-        for p in range(num_palettes):
-            mask = tile_pal_map == p
-            output[mask] = lut_index[p][bgr_grid[mask]]
-
-    elif dither_method == DITHER_ORDERED:
-        # Ordered (Bayer) dithering: add threshold matrix, clamp, quantize
-        bayer_tiled = np.tile(_BAYER_4x4_SCALED,
-                              ((H + 3) // 4, (W + 3) // 4))[:H, :W]
-        rgb_dithered = rgb_q.copy()
-        for c in range(3):
-            rgb_dithered[:, :, c] = np.clip(rgb_dithered[:, :, c] + bayer_tiled,
-                                            0, 255)
-        rgb5_d = np.round(rgb_dithered * 31.0 / 255.0).clip(0, 31).astype(np.uint8)
-        bgr_grid = (rgb5_d[:, :, 0].astype(np.uint16) |
-                    (rgb5_d[:, :, 1].astype(np.uint16) << 5) |
-                    (rgb5_d[:, :, 2].astype(np.uint16) << 10))
-        tile_pal_map = np.repeat(np.repeat(tile_labels, 8, axis=0), 8, axis=1)
-        for p in range(num_palettes):
-            mask = tile_pal_map == p
-            output[mask] = lut_index[p][bgr_grid[mask]]
-
-    else:
-        # Floyd-Steinberg error diffusion (default)
-        # Convert numpy arrays to Python lists for fast element access in the tight loop
-        lut_idx_lists = [lut_index[p].tolist() for p in range(num_palettes)]
-        lut_r_lists = [lut_rgb[p, :, 0].tolist() for p in range(num_palettes)]
-        lut_g_lists = [lut_rgb[p, :, 1].tolist() for p in range(num_palettes)]
-        lut_b_lists = [lut_rgb[p, :, 2].tolist() for p in range(num_palettes)]
-        tile_labels_list = tile_labels.tolist()
-
-        # Error buffer: padded +1 col on each side, +1 row on bottom
-        err_r = [[0.0] * (W + 2) for _ in range(H + 1)]
-        err_g = [[0.0] * (W + 2) for _ in range(H + 1)]
-        err_b = [[0.0] * (W + 2) for _ in range(H + 1)]
-
-        # Pre-extract source image channels as Python lists
-        src_r = rgb_q[:, :, 0].tolist()
-        src_g = rgb_q[:, :, 1].tolist()
-        src_b = rgb_q[:, :, 2].tolist()
-
-        for y in range(H):
-            xp1 = 1  # error buffer x offset (pixel x=0 maps to err index 1)
-            tr = y >> 3  # y // 8
-            er_row = err_r[y]
-            eg_row = err_g[y]
-            eb_row = err_b[y]
-            er_next = err_r[y + 1]
-            eg_next = err_g[y + 1]
-            eb_next = err_b[y + 1]
-            sr_row = src_r[y]
-            sg_row = src_g[y]
-            sb_row = src_b[y]
-
-            for x in range(W):
-                ex = x + xp1  # error buffer index for this pixel
-
-                # Accumulated color = original + diffused error
-                ar = sr_row[x] + er_row[ex]
-                ag = sg_row[x] + eg_row[ex]
-                ab = sb_row[x] + eb_row[ex]
-
-                # Clamp to [0, 255]
-                if ar < 0.0: ar = 0.0
-                elif ar > 255.0: ar = 255.0
-                if ag < 0.0: ag = 0.0
-                elif ag > 255.0: ag = 255.0
-                if ab < 0.0: ab = 0.0
-                elif ab > 255.0: ab = 255.0
-
-                # Quantize accumulated color to BGR555 for LUT lookup
-                r5 = int(ar * 31.0 / 255.0 + 0.5)
-                g5 = int(ag * 31.0 / 255.0 + 0.5)
-                b5 = int(ab * 31.0 / 255.0 + 0.5)
-                if r5 > 31: r5 = 31
-                if g5 > 31: g5 = 31
-                if b5 > 31: b5 = 31
-                bgr = r5 | (g5 << 5) | (b5 << 10)
-
-                # Look up tile's sub-palette
-                p = tile_labels_list[tr][x >> 3]
-
-                # Nearest color via LUT
-                idx = lut_idx_lists[p][bgr]
-                nr = lut_r_lists[p][bgr]
-                ng = lut_g_lists[p][bgr]
-                nb = lut_b_lists[p][bgr]
-
-                output[y, x] = idx
-
-                # Quantization error
-                qr = ar - nr
-                qg = ag - ng
-                qb = ab - nb
-
-                # Distribute error (Floyd-Steinberg: 7/16, 3/16, 5/16, 1/16)
-                # Right (x+1)
-                er_row[ex + 1] += qr * 0.4375
-                eg_row[ex + 1] += qg * 0.4375
-                eb_row[ex + 1] += qb * 0.4375
-                # Bottom-left (x-1, y+1)
-                er_next[ex - 1] += qr * 0.1875
-                eg_next[ex - 1] += qg * 0.1875
-                eb_next[ex - 1] += qb * 0.1875
-                # Bottom (x, y+1)
-                er_next[ex] += qr * 0.3125
-                eg_next[ex] += qg * 0.3125
-                eb_next[ex] += qb * 0.3125
-                # Bottom-right (x+1, y+1)
-                er_next[ex + 1] += qr * 0.0625
-                eg_next[ex + 1] += qg * 0.0625
-                eb_next[ex + 1] += qb * 0.0625
-
-    # Encode to SNES format
-    tile_data, tilemap_data = encode_tiles_4bpp(output, tile_labels.astype(np.uint8), W, H)
-
-    # Write palette: num_palettes sub-palettes × 16 colors × 2 bytes
-    pal_bytes = bytearray(num_palettes * 16 * 2)
-    for p in range(num_palettes):
-        for ci in range(16):
-            bgr = sub_palettes[p][ci]
-            offset = (p * 16 + ci) * 2
-            pal_bytes[offset] = bgr & 0xFF
-            pal_bytes[offset + 1] = (bgr >> 8) & 0xFF
-
-    with open(pal_file, 'wb') as f:
-        f.write(pal_bytes)
-    with open(tile_file, 'wb') as f:
-        f.write(tile_data)
-    with open(map_file, 'wb') as f:
-        f.write(tilemap_data)
+    indices, labels = _map_pixels(rgb, tiles, palettes, dither_method)
+    tile_data, tilemap_data = encode_tiles_4bpp(indices, labels, rgb.shape[1], rgb.shape[0])
+    Path(pal_file).write_bytes(np.asarray(palettes, dtype='<u2').tobytes())
+    Path(tile_file).write_bytes(tile_data)
+    Path(map_file).write_bytes(tilemap_data)
+    return rgb
 
 
 def decode_tiles_4bpp_rgb(tiles_raw, palette_rgb, tile_pal_offsets=None):
@@ -1114,195 +670,147 @@ def decode_tiles_4bpp_rgb(tiles_raw, palette_rgb, tile_pal_offsets=None):
       Bytes 16-31: bitplanes 2,3 interleaved by row (2 bytes/row x 8 rows)
     Each pixel's 4-bit color index = bp0 | (bp1<<1) | (bp2<<2) | (bp3<<3)
     """
-    N = tiles_raw.shape[0]
-    pixel_indices = np.zeros((N, 8, 8), dtype=np.uint8)
-    for row in range(8):
-        bp0 = tiles_raw[:, 2 * row].astype(np.uint16)
-        bp1 = tiles_raw[:, 2 * row + 1].astype(np.uint16)
-        bp2 = tiles_raw[:, 16 + 2 * row].astype(np.uint16)
-        bp3 = tiles_raw[:, 16 + 2 * row + 1].astype(np.uint16)
-        for px in range(8):
-            bit = 7 - px
-            pixel_indices[:, row, px] = (
-                ((bp0 >> bit) & 1) |
-                (((bp1 >> bit) & 1) << 1) |
-                (((bp2 >> bit) & 1) << 2) |
-                (((bp3 >> bit) & 1) << 3)
-            ).astype(np.uint8)
-    flat_indices = pixel_indices.reshape(N, 64)
-
+    indices = _decode_indices(tiles_raw).reshape(len(tiles_raw), 64)
     if tile_pal_offsets is not None:
-        # Offset indices by per-tile sub-palette base for multi-palette lookup
-        flat_indices = flat_indices.astype(np.uint16) + tile_pal_offsets[:, None]
-
-    rgb = palette_rgb[flat_indices]  # (N, 64, 3)
-    return rgb.reshape(N, 192)
+        indices = indices.astype(np.uint16) + tile_pal_offsets[:, None]
+    return palette_rgb[indices].reshape(len(tiles_raw), 192)
 
 
-def reduce_tiles(tile_file, tilemap_file, palette_file, max_tiles=MAX_TILES):
-    """Reduce tile count to max_tiles using global greedy merge in RGB color space.
+def _decode_indices(tiles):
+    planes = np.unpackbits(tiles.reshape(-1, 2, 8, 2, 1), axis=-1)
+    planes = planes.transpose(0, 2, 4, 1, 3).reshape(-1, 8, 8, 4)
+    return planes @ np.array([1, 2, 4, 8], dtype=np.uint8)
 
-    SNES VRAM budget is $4000 bytes = 512 tiles at 4BPP. Video frames at
-    256x160 can have up to 640 unique tiles. This function finds the most
-    similar tile pairs across the ENTIRE image and merges them, distributing
-    quality loss evenly rather than concentrating it in the bottom rows.
 
-    Uses L2 distance on actual RGB color values (decoded through the frame's
-    palette) for accurate visual similarity matching. Only merges tiles that
-    share the same sub-palette to preserve color accuracy.
+def _replacement_costs(indices, entries, palette, source):
+    """Score every stored pattern in each position's own palette, including flips."""
+    costs = np.full((len(entries), len(indices)), np.inf, dtype=np.float32)
+    flips = np.zeros(costs.shape, dtype=np.uint16)
+    pal_ids = (entries >> 10) & 7
+    weights = np.sqrt(RGB_WEIGHTS)
+    for p in np.unique(pal_ids):
+        rows = np.flatnonzero(pal_ids == p)
+        target = (source[rows] * weights).reshape(len(rows), -1)
+        candidates = palette[16 * int(p) + indices] * weights
+        # A flip changes the dot product but leaves the squared norm unchanged.
+        norms = (target * target).sum(axis=1)[:, None] + (candidates ** 2).sum(axis=(1, 2, 3))
+        for flip, oriented in enumerate(_orientations(candidates)):
+            distance = norms - 2 * (target @ oriented.reshape(len(indices), -1).T)
+            better = distance < costs[rows]
+            costs[rows] = np.where(better, distance, costs[rows])
+            flips[rows] = np.where(better, flip << 14, flips[rows])
+    return costs, flips
+
+
+def _select_patterns(costs, current, max_tiles):
+    """Remove the pattern whose loss costs least across all map references.
+
+    Track the next surviving choice at each position. If a replacement itself
+    gets removed later, rescore against the original pixels, never a merge chain.
     """
-    bytes_per_tile = 8 * BPP  # 32 for 4BPP
+    rows = np.arange(len(current))
+    alive = np.ones(costs.shape[1], dtype=bool)
+    error = costs[rows, current]
+    costs[rows, current] = np.inf
+    alternate = costs.argmin(axis=1)
+    for _ in range(len(alive) - max_tiles):
+        increase = costs[rows, alternate] - error
+        penalty = np.bincount(current, weights=increase, minlength=len(alive))
+        penalty[~alive] = np.inf
+        drop = penalty.argmin()
+        alive[drop] = False
+        moved = current == drop
+        current[moved] = alternate[moved]
+        error[moved] = costs[moved, current[moved]]
+        costs[:, drop] = np.inf
+        costs[moved, current[moved]] = np.inf
+        changed = moved | (alternate == drop)
+        alternate[changed] = costs[changed].argmin(axis=1)
+    return alive
 
-    with open(tile_file, 'rb') as f:
-        tile_data = f.read()
-    num_tiles = len(tile_data) // bytes_per_tile
-    if num_tiles <= max_tiles:
-        return  # nothing to do
 
-    tiles = np.frombuffer(tile_data, dtype=np.uint8).reshape(num_tiles, bytes_per_tile)
+def reduce_tiles(tile_file, tilemap_file, palette_file, max_tiles=MAX_TILES,
+                 source_rgb=None):
+    """Fit the VRAM budget with source-aware, palette-safe pattern reuse."""
+    if not 1 <= max_tiles <= MAX_TILES:
+        raise ValueError(f'Expected 1..{MAX_TILES} tiles')
+    tiles = np.frombuffer(Path(tile_file).read_bytes(), dtype=np.uint8).reshape(-1, 32)
+    if len(tiles) <= max_tiles:
+        return
 
-    palette_rgb = read_snes_palette(palette_file)
+    palette = read_snes_palette(palette_file)
+    entries = np.frombuffer(Path(tilemap_file).read_bytes(), dtype='<u2')
+    original = entries & 0x3ff
+    indices = _decode_indices(tiles)
+    if source_rgb is None:
+        # Standalone reduction of an existing frame, including mirrored entries.
+        displayed = np.stack(list(_orientations(indices)))[entries >> 14, original]
+        source = palette[displayed + ((entries >> 10) & 7)[:, None, None] * 16]
+    else:
+        h, w = source_rgb.shape[:2]
+        source = source_rgb.reshape(h // 8, 8, w // 8, 8, 3).transpose(0, 2, 1, 3, 4)
+        source = source.reshape(-1, 8, 8, 3)
 
-    # Read tilemap to get per-tile palette assignment
-    with open(tilemap_file, 'rb') as f:
-        tilemap_raw = f.read()
-    tilemap_arr = np.frombuffer(tilemap_raw, dtype=np.uint16).copy()
-    tm_tile_indices = tilemap_arr & 0x3ff
-    tm_pal_bits = (tilemap_arr >> 10) & 0x7
+    costs, flips = _replacement_costs(indices, entries, palette, source)
+    current = original.copy()
+    alive = _select_patterns(costs, current, max_tiles)
+    flags = entries & 0xfc00
+    moved = current != original
+    flags[moved] = (flags[moved] & 0x3c00) | flips[moved, current[moved]]
+    remap = (np.cumsum(alive) - 1).astype(np.uint16)
+    Path(tile_file).write_bytes(tiles[alive].tobytes())
+    Path(tilemap_file).write_bytes((flags | remap[current]).astype('<u2').tobytes())
 
-    # Determine palette for each unique tile (from first tilemap reference)
-    tile_palettes = np.zeros(num_tiles, dtype=np.uint8)
-    seen = np.zeros(num_tiles, dtype=bool)
-    for i in range(len(tilemap_arr)):
-        ti = int(tm_tile_indices[i])
-        if ti < num_tiles and not seen[ti]:
-            tile_palettes[ti] = tm_pal_bits[i]
-            seen[ti] = True
-
-    # Decode tiles to RGB using per-tile sub-palettes
-    tile_pal_offsets = tile_palettes.astype(np.uint16) * 16
-    pixels = decode_tiles_4bpp_rgb(tiles, palette_rgb, tile_pal_offsets)  # (N, 192)
-
-    # Compute pairwise L2 squared distance matrix
-    sq_norms = np.sum(pixels * pixels, axis=1)
-    dot_products = pixels @ pixels.T
-    dist = sq_norms[:, None] + sq_norms[None, :] - 2 * dot_products
-
-    # Block cross-palette merges (set distance to infinity)
-    same_pal = tile_palettes[:, None] == tile_palettes[None, :]
-    dist = np.where(same_pal, dist, np.inf)
-
-    # Get all unique pairs (i < j) sorted by distance
-    rows_idx, cols_idx = np.triu_indices(num_tiles, k=1)
-    pair_dists = dist[rows_idx, cols_idx]
-    sort_order = np.argsort(pair_dists)
-
-    # Greedy merge: iterate through closest pairs, merge when both alive
-    to_remove = num_tiles - max_tiles
-    alive = set(range(num_tiles))
-    merge_target = list(range(num_tiles))
-    removed = 0
-
-    for idx in sort_order:
-        if removed >= to_remove:
-            break
-        d = pair_dists[sort_order[removed]] if removed < len(sort_order) else 0
-        i = int(rows_idx[idx])
-        j = int(cols_idx[idx])
-        if i not in alive or j not in alive:
-            continue
-        if not np.isfinite(dist[i, j]):
-            break  # only inf-distance pairs remain
-        alive.discard(j)
-        merge_target[j] = i
-        removed += 1
-
-    # Resolve transitive merges
-    for idx in range(num_tiles):
-        target = merge_target[idx]
-        while merge_target[target] != target:
-            target = merge_target[target]
-        merge_target[idx] = target
-
-    # Re-index surviving tiles
-    alive_sorted = sorted(alive)
-    reindex = {}
-    for new_i, old_i in enumerate(alive_sorted):
-        reindex[old_i] = new_i
-
-    final_remap = np.array([reindex[merge_target[i]] for i in range(num_tiles)],
-                           dtype=np.uint16)
-
-    # Update tilemap (preserve palette/flip flags)
-    tile_indices = tilemap_arr & 0x3ff
-    flags = tilemap_arr & 0xfc00
-    new_indices = final_remap[tile_indices]
-    tilemap_arr = flags | new_indices
-
-    # Write reduced tiles
-    new_tile_data = tiles[alive_sorted].tobytes()
-    with open(tile_file, 'wb') as f:
-        f.write(new_tile_data)
-
-    with open(tilemap_file, 'wb') as f:
-        f.write(tilemap_arr.tobytes())
 
 def convert_frame_superfamiconv(png_path, num_palettes=PALETTES,
                                 dither_method=DEFAULT_DITHER,
                                 max_tiles=MAX_TILES, grayscale=False,
                                 shared_palette=None,
-                                palette_method='kmeans'):
+                                palette_method='tileaware'):
     """Convert one PNG frame to SNES tiles/tilemap/palette.
 
     Uses per-tile sub-palette optimization with configurable dithering
     for smooth gradients and high color fidelity.
     """
-    base = png_path[:-4]  # Remove .png
+    base = os.path.splitext(png_path)[0]
     pal_file = base + '.palette'
     tile_file = base + '.tiles'
     map_file = base + '.tilemap'
 
     try:
-        per_tile_palette_optimize(png_path, pal_file, tile_file, map_file,
-                                  num_palettes=num_palettes,
-                                  dither_method=dither_method,
-                                  grayscale=grayscale,
-                                  shared_palette=shared_palette,
-                                  palette_method=palette_method)
+        if not 1 <= max_tiles <= MAX_TILES:
+            raise ValueError(f'Expected 1..{MAX_TILES} tiles')
+        source = per_tile_palette_optimize(
+            png_path, pal_file, tile_file, map_file, num_palettes=num_palettes,
+            dither_method=dither_method, grayscale=grayscale,
+            shared_palette=shared_palette, palette_method=palette_method)
+        reduce_tiles(tile_file, map_file, pal_file, max_tiles, source_rgb=source)
+        pad_tilemap(map_file)
     except Exception as e:
         return False, str(e)
 
-    # Reduce tiles to fit in VRAM buffer
-    reduce_tiles(tile_file, map_file, pal_file, max_tiles=max_tiles)
-
-    # Pad tilemap to 32x20 standard size
-    pad_tilemap(map_file)
-
     return True, ""
+
+
+def compute_chapter_palette(pngs, num_palettes, grayscale, palette_method):
+    """Sample the whole chapter, including its last frame, for both CLI and GUI."""
+    sample = np.linspace(0, len(pngs) - 1, min(20, len(pngs)), dtype=int)
+    return compute_shared_palette([pngs[i] for i in sample], num_palettes,
+                                  grayscale, palette_method)
+
 
 def convert_chapter_frames(chapter_dir, max_workers=4, num_palettes=PALETTES,
                            dither_method=DEFAULT_DITHER, max_tiles=MAX_TILES,
                            grayscale=False, shared_palette_enabled=False,
-                           palette_method='kmeans'):
+                           palette_method='tileaware'):
     """Convert all PNG frames in a chapter directory to SNES tiles."""
     pngs = sorted(glob.glob(os.path.join(chapter_dir, "*.gfx_video.png")))
     if not pngs:
         return 0
 
-    # Compute shared palette across chapter frames if enabled
     shared_pal = None
     if shared_palette_enabled:
-        # Sample up to 20 evenly-spaced frames for palette computation
-        sample_count = min(20, len(pngs))
-        if sample_count > 0:
-            step = max(1, len(pngs) // sample_count)
-            sample_paths = pngs[::step][:sample_count]
-            if palette_method == 'tileaware':
-                shared_pal = compute_shared_palette_tileaware(
-                    sample_paths, num_palettes=num_palettes, grayscale=grayscale)
-            else:
-                shared_pal = compute_shared_palette(
-                    sample_paths, num_palettes=num_palettes, grayscale=grayscale)
+        shared_pal = compute_chapter_palette(pngs, num_palettes, grayscale, palette_method)
 
     converted = 0
     failed = 0
@@ -1324,6 +832,33 @@ def convert_chapter_frames(chapter_dir, max_workers=4, num_palettes=PALETTES,
                     print(f"    WARN: Failed {os.path.basename(futures[future])}: {err}")
 
     return converted
+
+
+def _conversion_signature(pngs, args):
+    """Invalidate legacy conversions and any change to input frames or quality."""
+    return {
+        'encoder': 2,
+        'method': args.palette_method, 'palettes': args.palettes,
+        'shared': args.shared_palette, 'dither': args.dither,
+        'grayscale': args.grayscale, 'tiles': args.max_tiles,
+        'frames': [[p.name, p.stat().st_mtime_ns, p.stat().st_size] for p in pngs],
+    }
+
+
+def _cache_matches(stamp, signature, pngs):
+    try:
+        if json.loads(stamp.read_text()) != signature:
+            return False
+        for p in pngs:
+            size = p.with_suffix('.tiles').stat().st_size
+            if (not 0 < size <= 32 * signature['tiles'] or size % 32
+                    or p.with_suffix('.tilemap').stat().st_size != TILEMAP_TARGET_SIZE
+                    or p.with_suffix('.palette').stat().st_size != 32 * signature['palettes']):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
 
 # ---------- Main Pipeline ----------
 def main():
@@ -1369,6 +904,12 @@ def main():
                         choices=list(SCENE_PREFIXES.keys()),
                         help='Process only chapters belonging to a specific scene')
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error('--workers must be positive')
+    if not 1 <= args.palettes <= PALETTES:
+        parser.error(f'--palettes must be in 1..{PALETTES}')
+    if not 1 <= args.max_tiles <= MAX_TILES:
+        parser.error(f'--max-tiles must be in 1..{MAX_TILES}')
 
     # Resolve scene filter to chapter prefix
     scene_prefix = None
@@ -1385,10 +926,7 @@ def main():
     print(f"Output MSU:   {OUTPUT_MSU}")
     print(f"Workers:      {args.workers}")
 
-    ffmpeg_path, needs_win_paths, has_cuda = get_ffmpeg()
-    print(f"ffmpeg:       {ffmpeg_path}")
-    print(f"CUDA GPU:     {'Yes' if has_cuda else 'No (CPU fallback)'}")
-    print(f"superfamiconv: {SUPERFAMICONV}")
+    print(f"ffmpeg:       {FFMPEG}")
     print(f"Dithering:    {args.dither}")
     print(f"Palette opt:  {args.palette_method}")
     print(f"Palettes:     {args.palettes}")
@@ -1403,28 +941,17 @@ def main():
     if args.scene:
         print(f"Scene filter: {args.scene} (prefix: {scene_prefix})")
 
-    # Load Daphne framefile for direct .m2v/.ogg extraction (mandatory)
-    if not os.path.exists(args.framefile):
-        print(f"\nERROR: Daphne framefile not found: {args.framefile}")
-        sys.exit(1)
-
-    daphne_segments = parse_framefile(args.framefile, args.content_root)
-    print(f"Framefile:    {args.framefile} ({len(daphne_segments)} segments)")
-
-    if daphne_segments:
-        sample_m2v = daphne_segments[0]['m2v_path']
-        content_dir = os.path.dirname(sample_m2v)
-        if os.path.isdir(content_dir):
-            print(f"Content root: {content_dir}")
-        else:
-            print(f"\nERROR: Content root not found: {content_dir}")
-            sys.exit(1)
-    else:
-        print(f"\nERROR: Framefile parsed 0 segments")
-        sys.exit(1)
-
-    print(f"\nUsing direct .m2v/.ogg extraction from Daphne segments")
-    print()
+    if not (args.skip_extract and args.skip_audio):
+        if not os.path.exists(args.framefile):
+            parser.error(f"Daphne framefile not found: {args.framefile}")
+        daphne_segments = parse_framefile(args.framefile, args.content_root)
+        if not daphne_segments:
+            parser.error("Framefile parsed 0 segments")
+        content_dir = os.path.dirname(daphne_segments[0]['m2v_path'])
+        if not os.path.isdir(content_dir):
+            parser.error(f"Content root not found: {content_dir}")
+        print(f"Framefile:    {args.framefile} ({len(daphne_segments)} segments)")
+        print(f"Content root: {content_dir}")
 
     # Build chapter list
     chapters = []
@@ -1493,6 +1020,9 @@ def main():
         for name, cdir, xml in chapters:
             total_frames += len(glob.glob(os.path.join(cdir, "*.gfx_video.png")))
         print(f"Skipping extraction. {total_frames} existing PNG frames found.\n")
+
+    if args.skip_extract and not args.skip_convert and not total_frames:
+        parser.error('No extracted PNGs in the selected chapters. Run with extraction enabled.')
 
     # Phase 1b: Extract audio per chapter from .ogg segments
     total_audio = 0
@@ -1573,6 +1103,7 @@ def main():
         build_dir = os.path.dirname(OUTPUT_MSU)
         final_dir = str(DISTRIBUTION)
         os.makedirs(final_dir, exist_ok=True)
+        os.makedirs(build_dir, exist_ok=True)
         roar_name = os.path.basename(DRAGON_ROAR_PCM)
         shutil.copy2(DRAGON_ROAR_PCM, os.path.join(build_dir, roar_name))
         shutil.copy2(DRAGON_ROAR_PCM, os.path.join(final_dir, roar_name))
@@ -1589,16 +1120,19 @@ def main():
         convert_start = time.time()
 
         for i, (name, cdir, xml) in enumerate(chapters):
-            pngs = glob.glob(os.path.join(cdir, "*.gfx_video.png"))
-            existing_tiles = glob.glob(os.path.join(cdir, "*.gfx_video.tiles"))
-
+            pngs = sorted(Path(cdir).glob("*.gfx_video.png"))
             if not pngs:
                 continue
 
-            if len(existing_tiles) == len(pngs) and not args.clean:
-                print(f"[{i+1:3d}/{len(chapters)}] {name}: {len(existing_tiles)} tiles (cached)")
-                total_converted += len(existing_tiles)
+            stamp = Path(cdir) / ".msu-encoder.json"
+            signature = _conversion_signature(pngs, args)
+            if not args.clean and _cache_matches(stamp, signature, pngs):
+                print(f"[{i+1:3d}/{len(chapters)}] {name}: {len(pngs)} tiles (cached)")
+                total_converted += len(pngs)
                 continue
+
+            # An interrupted rebuild must not leave an old, valid-looking stamp.
+            stamp.unlink(missing_ok=True)
 
             n = convert_chapter_frames(cdir, max_workers=args.workers,
                                        num_palettes=args.palettes,
@@ -1607,6 +1141,9 @@ def main():
                                        grayscale=args.grayscale,
                                        shared_palette_enabled=args.shared_palette,
                                        palette_method=args.palette_method)
+            if n != len(pngs):
+                sys.exit(f"ERROR: {name} converted {n}/{len(pngs)} frames. Packaging stopped.")
+            stamp.write_text(json.dumps(signature))
             total_converted += n
             print(f"[{i+1:3d}/{len(chapters)}] {name}: {n}/{len(pngs)} converted")
 

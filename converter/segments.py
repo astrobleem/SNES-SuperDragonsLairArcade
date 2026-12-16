@@ -37,7 +37,7 @@ class SegmentList:
             self.segments = []
 
     @classmethod
-    def create_default(cls, duration: float, dither_method: str = 'floyd-steinberg',
+    def create_default(cls, duration: float, dither_method: str = 'none',
                        num_palettes: int = 8, max_tiles: int = 512,
                        grayscale: bool = False,
                        shared_palette: bool = False,
@@ -163,7 +163,7 @@ class SegmentList:
         if not self.segments:
             self.segments = [Segment(
                 start_time=0.0, end_time=new_duration,
-                dither_method='floyd-steinberg',
+                dither_method='none',
                 num_palettes=8, max_tiles=512,
             )]
             return

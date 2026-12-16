@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-benchmark_converters.py - Compare gracon.py vs superfamiconv + reduce_tiles
+benchmark_converters.py - Compare gracon.py vs MSU encoder
 
 Measures wall time, tile count, PSNR, and output sizes for both converters
 on the same test images. Uses background PNGs (always on disk) and optionally
@@ -21,7 +21,6 @@ os.environ['OMP_NUM_THREADS'] = '1'
 import time
 import glob
 import argparse
-import struct
 import tempfile
 import shutil
 import numpy as np
@@ -39,20 +38,10 @@ PROJECT_DIR = str(PROJECT_ROOT)
 BACKGROUNDS_DIR = os.path.join(PROJECT_DIR, 'data', 'backgrounds')
 CHAPTERS_DIR = os.path.join(PROJECT_DIR, 'data', 'chapters')
 
-# Pipeline constants (must match generate_msu_data.py)
-BPP = 4
-PALETTES = 1
-MAX_TILES = 512
-MAX_COLORS = PALETTES * (2 ** BPP)
-FRAME_WIDTH = 256
-FRAME_HEIGHT = 160
-TILEMAP_TARGET_SIZE = 1280  # 32x20 tiles * 2 bytes
-
-# Import superfamiconv converter + reduce_tiles from generate_msu_data
-from generate_msu_data import (
-    convert_frame_superfamiconv, reduce_tiles, pad_tilemap,
-    read_snes_palette, decode_tiles_4bpp_rgb, SUPERFAMICONV,
-)
+from generate_msu_data import (BPP, PALETTES, MAX_TILES, TILEMAP_TARGET_SIZE,
+                               convert_frame_superfamiconv)
+sys.path.insert(0, PROJECT_DIR)
+from converter.preview import reconstruct_image
 
 
 def make_gracon_options(maxtiles=MAX_TILES):
@@ -116,87 +105,16 @@ def convert_frame_gracon_bench(png_path, tmp_dir, options):
 
 
 def convert_frame_sfc_bench(png_path, tmp_dir):
-    """Convert one PNG using superfamiconv + reduce_tiles.
-
-    Copies png into the project tree (tmp subdir of data/) so superfamiconv's
-    relative-path requirement is satisfied. Cleans up after.
-    Returns (tile_bytes, map_bytes, pal_bytes) or raises on failure.
-    """
-    # superfamiconv needs paths relative to PROJECT_DIR, so work inside the project
-    work_dir = os.path.join(PROJECT_DIR, 'data', '_bench_tmp')
-    os.makedirs(work_dir, exist_ok=True)
-    tmp_png = os.path.join(work_dir, os.path.basename(png_path))
+    """Run the same encoder as the GUI, isolated from the production cache."""
+    tmp_png = os.path.join(tmp_dir, os.path.basename(png_path))
     shutil.copy2(png_path, tmp_png)
-
-    try:
-        ok, err = convert_frame_superfamiconv(tmp_png)
-        if not ok:
-            raise RuntimeError(f"superfamiconv failed: {err}")
-
-        base = tmp_png[:-4]
-        with open(base + '.tiles', 'rb') as f:
-            tile_bytes = f.read()
-        with open(base + '.tilemap', 'rb') as f:
-            map_bytes = f.read()
-        with open(base + '.palette', 'rb') as f:
-            pal_bytes = f.read()
-
-        return tile_bytes, map_bytes, pal_bytes
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
-
-
-def reconstruct_image(tile_bytes, map_bytes, pal_bytes, width=256, height=160):
-    """Reconstruct RGB image from SNES tile/tilemap/palette data.
-
-    Returns (height, width, 3) float32 array.
-    """
-    bytes_per_tile = 8 * BPP  # 32
-    num_tiles = len(tile_bytes) // bytes_per_tile
-    tiles_w = width // 8
-    tiles_h = height // 8
-
-    # Parse palette
-    pal_rgb = np.zeros((16, 3), dtype=np.float32)
-    num_colors = min(16, len(pal_bytes) // 2)
-    for i in range(num_colors):
-        bgr555 = struct.unpack_from('<H', pal_bytes, i * 2)[0]
-        pal_rgb[i, 0] = (bgr555 & 0x1F) * (255.0 / 31.0)
-        pal_rgb[i, 1] = ((bgr555 >> 5) & 0x1F) * (255.0 / 31.0)
-        pal_rgb[i, 2] = ((bgr555 >> 10) & 0x1F) * (255.0 / 31.0)
-
-    # Decode tiles to RGB
-    tiles_raw = np.frombuffer(tile_bytes, dtype=np.uint8).reshape(num_tiles, bytes_per_tile)
-    tiles_rgb = decode_tiles_4bpp_rgb(tiles_raw, pal_rgb)  # (N, 192)
-
-    # Parse tilemap
-    tilemap = np.frombuffer(map_bytes[:tiles_w * tiles_h * 2], dtype=np.uint16)
-    tile_indices = tilemap & 0x3FF
-    h_flip = (tilemap >> 14) & 1
-    v_flip = (tilemap >> 15) & 1
-
-    # Reconstruct
-    img = np.zeros((height, width, 3), dtype=np.float32)
-    for ty in range(tiles_h):
-        for tx in range(tiles_w):
-            map_idx = ty * tiles_w + tx
-            if map_idx >= len(tilemap):
-                continue
-            tidx = int(tile_indices[map_idx])
-            if tidx >= num_tiles:
-                continue
-
-            tile_rgb = tiles_rgb[tidx].reshape(8, 8, 3)
-
-            if h_flip[map_idx]:
-                tile_rgb = tile_rgb[:, ::-1, :]
-            if v_flip[map_idx]:
-                tile_rgb = tile_rgb[::-1, :, :]
-
-            y0, x0 = ty * 8, tx * 8
-            img[y0:y0+8, x0:x0+8, :] = tile_rgb
-
-    return img
+    ok, err = convert_frame_superfamiconv(tmp_png)
+    if not ok:
+        raise RuntimeError(err)
+    base = tmp_png[:-4]
+    with open(base + '.tiles', 'rb') as tiles, open(base + '.tilemap', 'rb') as tilemap, \
+            open(base + '.palette', 'rb') as palette:
+        return tiles.read(), tilemap.read(), palette.read()
 
 
 def compute_psnr(original_path, reconstructed, width=256, height=160):
@@ -275,7 +193,7 @@ def run_benchmark(images, warmup=2, verbose=False):
         finally:
             shutil.rmtree(tmp_gracon, ignore_errors=True)
 
-        # --- superfamiconv + reduce_tiles ---
+        # --- MSU encoder ---
         tmp_sfc = tempfile.mkdtemp(prefix='bench_sfc_')
         try:
             t0 = time.perf_counter()
@@ -287,16 +205,16 @@ def run_benchmark(images, warmup=2, verbose=False):
             sfc_total_size = len(sfc_tiles) + len(sfc_map) + len(sfc_pal)
         except Exception as e:
             if verbose:
-                print(f"    superfamiconv ERROR: {e}")
+                print(f"    MSU encoder ERROR: {e}")
             sfc_time = sfc_tile_count = sfc_psnr = sfc_total_size = None
         finally:
             shutil.rmtree(tmp_sfc, ignore_errors=True)
 
         if verbose and gc_time is not None and sfc_time is not None:
-            speedup = sfc_time / gc_time if gc_time > 0 else float('inf')
+            speedup = gc_time / sfc_time if sfc_time > 0 else float('inf')
             print(f"    gracon:       {gc_time*1000:7.1f}ms  tiles={gc_tile_count:3d}  "
                   f"PSNR={gc_psnr:5.1f}dB  size={gc_total_size}")
-            print(f"    superfamiconv:{sfc_time*1000:7.1f}ms  tiles={sfc_tile_count:3d}  "
+            print(f"    MSU encoder:  {sfc_time*1000:7.1f}ms  tiles={sfc_tile_count:3d}  "
                   f"PSNR={sfc_psnr:5.1f}dB  size={sfc_total_size}")
             print(f"    speedup: {speedup:.1f}x")
 
@@ -337,14 +255,14 @@ def print_summary(results):
     print("=" * 80)
 
     # Per-image table
-    hdr = f"{'Image':<40} {'gracon ms':>9} {'sfc ms':>9} {'Speedup':>8} {'gc PSNR':>8} {'sfc PSNR':>9}"
+    hdr = f"{'Image':<40} {'gracon ms':>9} {'MSU ms':>9} {'Speedup':>8} {'gc PSNR':>8} {'MSU PSNR':>9}"
     print(hdr)
     print("-" * len(hdr))
     for r in results:
         gc_t = f"{r['gracon_time']*1000:.1f}" if r['gracon_time'] is not None else "ERR"
         sfc_t = f"{r['sfc_time']*1000:.1f}" if r['sfc_time'] is not None else "ERR"
         if r['gracon_time'] and r['sfc_time'] and r['gracon_time'] > 0:
-            spd = f"{r['sfc_time']/r['gracon_time']:.1f}x"
+            spd = f"{r['gracon_time']/r['sfc_time']:.1f}x"
         else:
             spd = "N/A"
         gc_p = f"{r['gracon_psnr']:.1f}" if r['gracon_psnr'] is not None else "ERR"
@@ -360,34 +278,34 @@ def print_summary(results):
 
     print("--- Timing (ms) ---")
     print(f"  gracon:       {stats([t*1000 for t in gc_times])}")
-    print(f"  superfamiconv:{stats([t*1000 for t in sfc_times])}")
+    print(f"  MSU encoder:  {stats([t*1000 for t in sfc_times])}")
     if gc_times and sfc_times:
-        mean_speedup = np.mean(sfc_times) / np.mean(gc_times)
-        med_speedup = np.median(sfc_times) / np.median(gc_times)
+        mean_speedup = np.mean(gc_times) / np.mean(sfc_times)
+        med_speedup = np.median(gc_times) / np.median(sfc_times)
         print(f"  Mean speedup: {mean_speedup:.1f}x  Median speedup: {med_speedup:.1f}x")
 
     print(f"\n--- PSNR (dB) ---")
     print(f"  gracon:       {stats(gc_psnrs)}")
-    print(f"  superfamiconv:{stats(sfc_psnrs)}")
+    print(f"  MSU encoder:  {stats(sfc_psnrs)}")
 
     print(f"\n--- Tile count ---")
     print(f"  gracon:       {stats([float(t) for t in gc_tiles_list])}")
-    print(f"  superfamiconv:{stats([float(t) for t in sfc_tiles_list])}")
+    print(f"  MSU encoder:  {stats([float(t) for t in sfc_tiles_list])}")
 
     # Throughput estimate for full pipeline (~35K frames)
     if gc_times:
         gc_fps = 1.0 / np.mean(gc_times)
         print(f"\n--- Estimated throughput (35K frames) ---")
-        print(f"  gracon:        {gc_fps:.0f} frames/sec  → {35000/gc_fps/60:.1f} min total")
+        print(f"  gracon:        {gc_fps:.2f} frames/sec  → {35000/gc_fps/60:.1f} min total")
     if sfc_times:
         sfc_fps = 1.0 / np.mean(sfc_times)
-        print(f"  superfamiconv: {sfc_fps:.0f} frames/sec  → {35000/sfc_fps/60:.1f} min total")
+        print(f"  MSU encoder:   {sfc_fps:.2f} frames/sec  → {35000/sfc_fps/60:.1f} min total")
 
     print("=" * 80)
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Benchmark gracon vs superfamiconv')
+    parser = argparse.ArgumentParser(description='Benchmark gracon vs MSU encoder')
     parser.add_argument('--verbose', '-v', action='store_true',
                         help='Print per-image details')
     parser.add_argument('--frames', type=int, default=50,
@@ -396,15 +314,8 @@ def main():
                         help='Warmup iterations to exclude (default: 2)')
     args = parser.parse_args()
 
-    print("Benchmark: gracon.py vs superfamiconv + reduce_tiles")
-    print(f"  superfamiconv: {SUPERFAMICONV}")
-    print(f"  gracon:        {os.path.join(TOOLS_DIR, 'gracon.py')}")
-    print()
-
-    # Check superfamiconv exists
-    if not os.path.exists(SUPERFAMICONV):
-        print(f"WARNING: superfamiconv not found at {SUPERFAMICONV}")
-        print("  superfamiconv results will show as ERR")
+    print("Benchmark: gracon.py vs MSU encoder")
+    print(f"  {PALETTES} palettes, {MAX_TILES} tiles")
 
     images = find_test_images(max_video_frames=args.frames)
     if not images:

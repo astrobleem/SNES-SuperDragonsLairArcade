@@ -90,7 +90,7 @@ python converter/gui.py
 Key capabilities:
 - **Scene/chapter browser** with live preview of extracted PNG frames alongside SNES 4BPP tile reconstruction
 - **Frame scrubber** with arrow-key single-frame stepping for frame-accurate inspection
-- **Per-segment quality settings** — split chapters into segments, each with independent dithering (none / Floyd-Steinberg / ordered), palette count (1-8), max tiles, grayscale, and shared palette options
+- **Segment presets** — compare dithering, palettes, tile limits and grayscale. Generate uses the current settings for all selected scenes.
 - **Segment save/load** — export segment layouts as JSON for persistence across sessions
 - **Animated clip preview** — render ~2 seconds of converted frames and play back at 24fps
 - **Full pipeline control** — run extraction, audio, conversion, and packaging phases with progress tracking
@@ -127,20 +127,19 @@ Type normalization: `direction` + `type="left"` becomes `Event.direction_generic
 
 Orchestrates the full MSU-1 video pipeline from Daphne .m2v/.ogg source segments:
 
-1. **Phase 1a:** Extract 256x192 PNG frames via ffmpeg (CPU decode, yadif deinterlace, 23.976 fps)
+1. **Phase 1a:** Extract 256×160 RGB PNG frames via ffmpeg (CPU decode, yadif deinterlace, 23.976 fps)
 2. **Phase 1b:** Extract audio from paired .ogg segments to WAV then MSU-1 PCM
-3. **Phase 1c:** Copy PCM files to build/ and sfc/ directories
+3. **Phase 1c:** Copy PCM files to build/ and distribution/ directories
 4. **Phase 1d:** Copy dragon roar PCM (track 900) from data/sounds/
-5. **Phase 1e:** Generate blank frames for zero-duration routing chapters
-6. **Phase 2:** Convert each PNG to SNES palette/tiles/tilemap via superfamiconv, then merge 768 unique tiles to 384 per frame using RGB-space L2-distance greedy reduction
-7. **Phase 3:** Package all chapters into single `.msu` file via msu1blockwriter.py
+5. **Phase 2:** Fit up to eight sub-palettes, map 640 positions to at most 512 4bpp tiles, and write tilemap, tile and palette data. The default uses per-frame tile-aware fitting with dithering disabled.
+6. **Phase 3:** Package all chapters into a single `.msu` file via msu1blockwriter.py
 
 ```bash
-# Full pipeline (~1hr with 8 workers)
-wsl -e bash -c "cd <wsl-project-root> && python3 tools/generate_msu_data.py --workers 8"
+# Full pipeline
+python3 tools/generate_msu_data.py --workers 8
 
-# Skip frame extraction, reuse existing PNGs (~23 min)
-wsl -e bash -c "cd <wsl-project-root> && python3 tools/generate_msu_data.py --skip-extract --workers 8"
+# Reuse RGB PNGs and audio with the new encoder
+python3 tools/generate_msu_data.py --skip-extract --skip-audio --workers 8
 
 # Audio-only (skip video extraction, conversion, and packaging)
 wsl -e bash -c "cd <wsl-project-root> && python3 tools/generate_msu_data.py --skip-extract --skip-convert --skip-package --workers 8"
@@ -148,10 +147,9 @@ wsl -e bash -c "cd <wsl-project-root> && python3 tools/generate_msu_data.py --sk
 
 **Key constraints:**
 - `OPENBLAS_NUM_THREADS=1` set automatically to prevent BLAS thread corruption
-- superfamiconv requires RELATIVE paths (not absolute `/mnt/` paths)
-- 16 colors per frame (1 sub-palette); CGRAM limited to 8 BG palettes
+- Each 8×8 tile uses one palette with 15 opaque colors. Index 0 is transparent.
 - `make clean` DELETES `data/chapters/` — run MSU generation AFTER final build
-- Requires Daphne framefile at `data/laserdisc/dl_lair.txt`
+- Extraction uses the Daphne framefile at `data/laserdisc/framefile/dlcdrom.TXT`
 
 **Output:** `build/SuperDragonsLairArcade.msu` (~516 MB) + per-chapter `.pcm` files
 

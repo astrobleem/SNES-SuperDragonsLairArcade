@@ -78,342 +78,168 @@ def _components_to_bgr555(r, g, b):
     return (ri | (gi << 5) | (bi << 10)).astype(np.uint16)
 
 
-def _weighted_dist_sq(r1, g1, b1, r2, g2, b2):
-    """Perceptual weighted squared distance: 2*dR^2 + 4*dG^2 + 1*dB^2."""
-    dr = r1 - r2
-    dg = g1 - g2
-    db = b1 - b2
-    return 2.0 * dr * dr + 4.0 * dg * dg + db * db
+# All fitting, tile assignment and pixel mapping use the same RGB metric.
+# Give luminance detail more weight without discarding blue/purple shading.
+RGB_WEIGHTS = np.array([2.0, 3.0, 1.5], dtype=np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Core algorithm
-# ---------------------------------------------------------------------------
+def color_distances(pixels, centers):
+    """Weighted squared distances, without an N x K x 3 temporary."""
+    weighted = centers * RGB_WEIGHTS
+    distances = pixels @ (-2 * weighted).T
+    distances += (centers * weighted).sum(axis=1)
+    distances += (pixels * pixels * RGB_WEIGHTS).sum(axis=1)[:, None]
+    return np.maximum(distances, 0, out=distances)
 
-def _tile_color_histograms(snes_tiles, pixels_per_tile):
-    """Build per-tile unique color lists and pixel counts.
 
-    Returns list of (colors_bgr555, counts) tuples, one per tile.
-    colors_bgr555 is a 1D uint16 array, counts is a matching int array.
+def _fit_colors(colors, counts, size):
+    """Weighted Lloyd fitting with deterministic seeds and a discrete final pass."""
+    if len(colors) <= size:
+        return colors[np.arange(size) % len(colors)].round()
+
+    centers = np.empty((size, 3), dtype=np.float32)
+    centers[0] = np.average(colors, weights=counts, axis=0)
+    # Seed poorly represented shades, balancing area against rare highlights.
+    importance = counts ** 0.65
+    nearest = np.full(len(colors), np.inf)
+    for i in range(1, size):
+        distance = color_distances(colors, centers[i-1:i])[:, 0]
+        nearest = np.minimum(nearest, distance)
+        centers[i] = colors[np.argmax(importance * nearest)]
+
+    for iteration in range(10):
+        distances = color_distances(colors, centers)
+        labels = distances.argmin(axis=1)
+        mass = np.bincount(labels, weights=counts, minlength=size)
+        sums = np.stack([np.bincount(labels, weights=counts * channel, minlength=size)
+                         for channel in colors.T], axis=1)
+        updated = (sums / np.maximum(mass, 1)[:, None]).astype(np.float32)
+        # After initialization, optimize on the actual 5-bit hardware grid.
+        if iteration >= 5:
+            updated = updated.round()
+        if not mass.all():
+            error = distances.min(axis=1)
+            for i in np.flatnonzero(mass == 0):
+                updated[i] = colors[np.argmax(error * counts)].round()
+                error = np.minimum(error, color_distances(colors, updated[i:i+1])[:, 0])
+        if np.array_equal(centers, updated):
+            break
+        centers = updated
+    return centers.round()
+
+
+def _color_bins(tiles):
+    """Group pixels by 15-bit word, keeping each bin's true RGB mean and area."""
+    pixels = tiles.reshape(-1, 3)
+    words = _components_to_bgr555(*pixels.T)
+    counts = np.bincount(words)
+    used = counts > 0
+    keys = (np.cumsum(used) - 1)[words].reshape(tiles.shape[:2])
+    sums = np.stack([np.bincount(words, weights=channel) for channel in pixels.T], axis=1)
+    colors = (sums[used] / counts[used, None]).astype(np.float32)
+    return colors, keys
+
+
+def fit_tile_palettes(tiles, num_palettes=8, colors_per_palette=16, trans_color=0,
+                      initial_labels=None):
+    """Fit opaque colors to (tiles, pixels, RGB) floats in 0..31 units.
+
+    Split the group with the largest total error, then reconsider the whole
+    frame against the rounded palettes. K-means callers supply a fixed initial
+    partition instead. Index zero stays reserved, even for opaque black pixels.
     """
-    n_tiles = snes_tiles.shape[0]
-    flat = snes_tiles.reshape(n_tiles, pixels_per_tile)
-    histograms = []
-    for i in range(n_tiles):
-        colors, counts = np.unique(flat[i], return_counts=True)
-        histograms.append((colors.astype(np.uint16), counts.astype(np.int32)))
-    return histograms
+    colors, keys = _color_bins(tiles)
+    n = len(tiles)
+    size = colors_per_palette - 1
+    palettes = np.zeros((num_palettes, size, 3), dtype=np.float32)
+    errors = np.full((num_palettes, n), np.inf, dtype=np.float32)
+    previous = [None] * num_palettes
+    if initial_labels is None:
+        labels = np.zeros(n, dtype=int)
+        # Contrasting line art and flat fills can have identical mean colors.
+        features = np.hstack([tiles.mean(axis=1), tiles.std(axis=1)])
+        features *= np.tile(np.sqrt(RGB_WEIGHTS), 2)
+        group_counts = range(1, num_palettes + 1)
+    else:
+        labels = initial_labels
+        group_counts = [num_palettes]
+
+    for groups in group_counts:
+        if groups > 1 and initial_labels is None:
+            costs = np.bincount(labels, weights=errors[:groups-1].min(axis=0),
+                                minlength=groups-1)
+            # Ignore singleton and constant groups that cannot be split.
+            for worst in np.argsort(-costs):
+                selected = labels == worst
+                points = features[selected]
+                if len(points) < 2:
+                    continue
+                axis = points.var(axis=0).argmax()
+                threshold = points[:, axis].mean()
+                split = selected & (features[:, axis] > threshold)
+                if split.any() and split.sum() < len(points):
+                    labels[split] = groups - 1
+                    previous[worst] = None
+                    break
+            else:
+                break
+
+        for _ in range(10 if groups == num_palettes else 3):
+            for p in range(groups):
+                counts = np.bincount(keys[labels == p].ravel(), minlength=len(colors))
+                if not counts.any() or np.array_equal(counts, previous[p]):
+                    continue
+                used = counts > 0
+                candidate = _fit_colors(colors[used], counts[used], size)
+                cost = color_distances(colors, candidate).min(axis=1)[keys].sum(axis=1)
+                # Re-seeding must never make the current assignment worse.
+                mask = labels == p
+                if previous[p] is None or cost[mask].sum() < errors[p, mask].sum():
+                    palettes[p] = candidate
+                    errors[p] = cost
+                previous[p] = counts
+
+            updated = errors[:groups].argmin(axis=0)
+            if initial_labels is not None or np.array_equal(labels, updated):
+                break
+            labels = updated
+
+    words = _components_to_bgr555(*palettes.transpose(2, 0, 1))
+    return [[trans_color] + row.tolist() for row in words]
 
 
-def _assign_tiles_to_palettes(palettes_rgb, histograms):
-    """Assign each tile to its lowest-error palette.
-
-    palettes_rgb: (num_pals, pal_size, 3) float64 -- R,G,B components
-    histograms: list of (colors_bgr555, counts) per tile
-
-    Returns (assignments, total_errors):
-        assignments: (n_tiles,) int -- palette index
-        total_errors: (n_tiles,) float -- weighted error per tile
-    """
-    n_pals = palettes_rgb.shape[0]
-    n_tiles = len(histograms)
-    assignments = np.zeros(n_tiles, dtype=np.int32)
-    total_errors = np.zeros(n_tiles, dtype=np.float64)
-
-    for i, (colors, counts) in enumerate(histograms):
-        cr, cg, cb = _bgr555_to_components(colors)
-        best_err = np.inf
-        best_pal = 0
-        for p in range(n_pals):
-            pr, pg, pb = palettes_rgb[p, :, 0], palettes_rgb[p, :, 1], palettes_rgb[p, :, 2]
-            dist = _weighted_dist_sq(
-                cr[:, None], cg[:, None], cb[:, None],
-                pr[None, :], pg[None, :], pb[None, :]
-            )
-            min_dist = dist.min(axis=1)
-            err = (min_dist * counts).sum()
-            if err < best_err:
-                best_err = err
-                best_pal = p
-        assignments[i] = best_pal
-        total_errors[i] = best_err
-
-    return assignments, total_errors
+def palette_colors(palettes):
+    """Unpack only opaque colors into floating-point 0..31 RGB."""
+    words = np.asarray(palettes, dtype=np.uint16)[:, 1:]
+    return np.stack(_bgr555_to_components(words), axis=-1).astype(np.float32)
 
 
-def _recompute_palette_centroids(palettes_rgb, histograms, assignments):
-    """Recompute each palette color as the weighted centroid of assigned pixels."""
-    n_pals = palettes_rgb.shape[0]
-    pal_size = palettes_rgb.shape[1]
-    new_pals = palettes_rgb.copy()
-
-    for p in range(n_pals):
-        tile_mask = (assignments == p)
-        if not tile_mask.any():
-            continue
-
-        all_colors_r = []
-        all_colors_g = []
-        all_colors_b = []
-        all_weights = []
-        indices = np.where(tile_mask)[0]
-        for i in indices:
-            colors, counts = histograms[i]
-            cr, cg, cb = _bgr555_to_components(colors)
-            all_colors_r.append(cr)
-            all_colors_g.append(cg)
-            all_colors_b.append(cb)
-            all_weights.append(counts.astype(np.float64))
-
-        if not all_colors_r:
-            continue
-
-        ar = np.concatenate(all_colors_r)
-        ag = np.concatenate(all_colors_g)
-        ab = np.concatenate(all_colors_b)
-        aw = np.concatenate(all_weights)
-
-        pr = new_pals[p, :, 0]
-        pg = new_pals[p, :, 1]
-        pb = new_pals[p, :, 2]
-
-        dist = _weighted_dist_sq(
-            ar[:, None], ag[:, None], ab[:, None],
-            pr[None, :], pg[None, :], pb[None, :]
-        )
-        nearest = dist.argmin(axis=1)
-
-        for c in range(pal_size):
-            mask = (nearest == c)
-            w = aw[mask]
-            if w.sum() > 0:
-                wsum = w.sum()
-                new_pals[p, c, 0] = (ar[mask] * w).sum() / wsum
-                new_pals[p, c, 1] = (ag[mask] * w).sum() / wsum
-                new_pals[p, c, 2] = (ab[mask] * w).sum() / wsum
-
-    return new_pals
+def map_tiles(tiles, palettes):
+    """Choose a real palette for every tile and retain its nearest pixel indices."""
+    flat = tiles.reshape(-1, 3)
+    best = np.full(len(tiles), np.inf)
+    labels = np.zeros(len(tiles), dtype=np.uint8)
+    indices = np.zeros(tiles.shape[:2], dtype=np.uint8)
+    for p, centers in enumerate(palette_colors(palettes)):
+        distances = color_distances(flat, centers)
+        nearest = distances.argmin(axis=1)
+        error = distances[np.arange(len(flat)), nearest].reshape(tiles.shape[:2]).sum(axis=1)
+        better = error < best
+        best[better] = error[better]
+        labels[better] = p
+        indices[better] = nearest.reshape(tiles.shape[:2])[better] + 1
+    return indices, labels
 
 
 def build_palettes_tileaware(snes_tiles, num_palettes=DEFAULT_NUM_PALETTES,
                              colors_per_palette=DEFAULT_COLORS_PER_PALETTE,
                              trans_color=None):
-    """Build sub-palettes using tile-aware iterative optimization.
-
-    Jointly assigns tiles to palettes and recomputes palette colors to minimize
-    per-tile quantization error. Based on tiledpalettequant by Rilden.
-
-    Args:
-        snes_tiles: (n_tiles, tile_h, tile_w) uint16 BGR555 pixels
-        num_palettes: number of sub-palettes to generate (default: 8)
-        colors_per_palette: colors per sub-palette including transparent (default: 16)
-        trans_color: BGR555 transparent color value (default: rgb_to_bgr555(0,0,0))
-
-    Returns (palettes, indexed_tiles, tile_pal_ids):
-        palettes:      list of num_palettes lists of colors_per_palette BGR555 values
-        indexed_tiles: (n_tiles, tile_h, tile_w) uint8 palette-relative indices
-        tile_pal_ids:  (n_tiles,) uint8 sub-palette assignments
-    """
-    if trans_color is None:
-        trans_color = rgb_to_bgr555(0, 0, 0)
-
-    n_tiles = snes_tiles.shape[0]
-    tile_h = snes_tiles.shape[1]
-    tile_w = snes_tiles.shape[2]
-    pixels_per_tile = tile_h * tile_w
-    pal_size = colors_per_palette - 1  # usable colors (index 0 = transparent)
-    rng = np.random.RandomState(42)
-
-    # Build per-tile color histograms
-    histograms = _tile_color_histograms(snes_tiles, pixels_per_tile)
-
-    # Gather all pixel colors with weights for global stats
-    all_r, all_g, all_b, all_w = [], [], [], []
-    for colors, counts in histograms:
-        cr, cg, cb = _bgr555_to_components(colors)
-        all_r.append(cr)
-        all_g.append(cg)
-        all_b.append(cb)
-        all_w.append(counts.astype(np.float64))
-    glob_r = np.concatenate(all_r)
-    glob_g = np.concatenate(all_g)
-    glob_b = np.concatenate(all_b)
-    glob_w = np.concatenate(all_w)
-
-    # Global weighted average color
-    ws = glob_w.sum()
-    avg_r = (glob_r * glob_w).sum() / ws
-    avg_g = (glob_g * glob_w).sum() / ws
-    avg_b = (glob_b * glob_w).sum() / ws
-
-    # --- Initialize palettes via splitting ---
-    palettes_rgb = np.zeros((1, pal_size, 3), dtype=np.float64)
-    palettes_rgb[0, 0] = [avg_r, avg_g, avg_b]
-
-    while palettes_rgb.shape[0] < num_palettes:
-        n_pals = palettes_rgb.shape[0]
-        assignments, _ = _assign_tiles_to_palettes(palettes_rgb, histograms)
-
-        _, tile_errors = _assign_tiles_to_palettes(palettes_rgb, histograms)
-        pal_errors = np.zeros(n_pals)
-        for i in range(n_tiles):
-            pal_errors[assignments[i]] += tile_errors[i]
-
-        worst = int(np.argmax(pal_errors))
-
-        new_pal = palettes_rgb[worst].copy()
-        perturbed = new_pal + rng.uniform(-1.5, 1.5, new_pal.shape)
-        perturbed = np.clip(perturbed, 0, 31)
-
-        palettes_rgb = np.concatenate([palettes_rgb, perturbed[None]], axis=0)
-
-        for _ in range(3):
-            assignments, _ = _assign_tiles_to_palettes(palettes_rgb, histograms)
-            palettes_rgb = _recompute_palette_centroids(palettes_rgb, histograms, assignments)
-
-    # --- Expand palettes from initial colors to full pal_size ---
-    for expand_round in range(3):
-        assignments, _ = _assign_tiles_to_palettes(palettes_rgb, histograms)
-
-        for p in range(num_palettes):
-            tile_mask = (assignments == p)
-            if not tile_mask.any():
-                continue
-
-            p_colors_r, p_colors_g, p_colors_b, p_weights = [], [], [], []
-            for i in np.where(tile_mask)[0]:
-                colors, counts = histograms[i]
-                cr, cg, cb = _bgr555_to_components(colors)
-                p_colors_r.append(cr)
-                p_colors_g.append(cg)
-                p_colors_b.append(cb)
-                p_weights.append(counts.astype(np.float64))
-
-            pr = np.concatenate(p_colors_r)
-            pg = np.concatenate(p_colors_g)
-            pb = np.concatenate(p_colors_b)
-            pw = np.concatenate(p_weights)
-
-            n_unique = len(pr)
-            n_centers = min(pal_size, n_unique)
-
-            if n_centers < 1:
-                continue
-
-            # k-means++ initialization
-            centers_r = np.zeros(n_centers)
-            centers_g = np.zeros(n_centers)
-            centers_b = np.zeros(n_centers)
-
-            probs = pw / pw.sum()
-            idx = rng.choice(n_unique, p=probs)
-            centers_r[0], centers_g[0], centers_b[0] = pr[idx], pg[idx], pb[idx]
-
-            for c in range(1, n_centers):
-                dist = np.full(n_unique, np.inf)
-                for cc in range(c):
-                    d = _weighted_dist_sq(pr, pg, pb, centers_r[cc], centers_g[cc], centers_b[cc])
-                    dist = np.minimum(dist, d)
-                probs = (dist * pw)
-                s = probs.sum()
-                if s > 0:
-                    probs /= s
-                else:
-                    probs = pw / pw.sum()
-                idx = rng.choice(n_unique, p=probs)
-                centers_r[c], centers_g[c], centers_b[c] = pr[idx], pg[idx], pb[idx]
-
-            # Run k-means iterations
-            for _ in range(8):
-                dist = _weighted_dist_sq(
-                    pr[:, None], pg[:, None], pb[:, None],
-                    centers_r[None, :], centers_g[None, :], centers_b[None, :]
-                )
-                nearest = dist.argmin(axis=1)
-                for c in range(n_centers):
-                    mask = (nearest == c)
-                    w = pw[mask]
-                    if w.sum() > 0:
-                        wsum = w.sum()
-                        centers_r[c] = (pr[mask] * w).sum() / wsum
-                        centers_g[c] = (pg[mask] * w).sum() / wsum
-                        centers_b[c] = (pb[mask] * w).sum() / wsum
-
-            palettes_rgb[p, :n_centers, 0] = centers_r
-            palettes_rgb[p, :n_centers, 1] = centers_g
-            palettes_rgb[p, :n_centers, 2] = centers_b
-            for c in range(n_centers, pal_size):
-                palettes_rgb[p, c] = palettes_rgb[p, 0]
-
-    # --- Main refinement: alternating assignment + centroid recomputation ---
-    best_palettes = palettes_rgb.copy()
-    best_error = np.inf
-
-    for iteration in range(10):
-        assignments, tile_errors = _assign_tiles_to_palettes(palettes_rgb, histograms)
-        total_err = tile_errors.sum()
-
-        if total_err < best_error:
-            best_error = total_err
-            best_palettes = palettes_rgb.copy()
-
-        palettes_rgb = _recompute_palette_centroids(palettes_rgb, histograms, assignments)
-
-    # Final assignment with best palettes
-    palettes_rgb = best_palettes
-    assignments, _ = _assign_tiles_to_palettes(palettes_rgb, histograms)
-    palettes_rgb = _recompute_palette_centroids(palettes_rgb, histograms, assignments)
-    assignments, _ = _assign_tiles_to_palettes(palettes_rgb, histograms)
-
-    # --- Quantize to BGR555 and build output ---
-    palettes_out = []
-    for p in range(num_palettes):
-        pal = [trans_color]
-        bgr_arr = _components_to_bgr555(
-            palettes_rgb[p, :, 0], palettes_rgb[p, :, 1], palettes_rgb[p, :, 2]
-        )
-        for c in range(pal_size):
-            pal.append(int(bgr_arr[c]))
-        palettes_out.append(pal)
-
-    # --- Palettize tiles: assign pixels to nearest color in assigned palette ---
-    flat_tiles = snes_tiles.reshape(n_tiles, pixels_per_tile).astype(np.int32)
-    tr = (flat_tiles & 0x1F).astype(np.float64)
-    tg = ((flat_tiles >> 5) & 0x1F).astype(np.float64)
-    tb = ((flat_tiles >> 10) & 0x1F).astype(np.float64)
-
-    indexed_tiles = np.zeros((n_tiles, pixels_per_tile), dtype=np.uint8)
-    tile_pal_ids = assignments.astype(np.uint8)
-
-    pal_decomp = []
-    for pal in palettes_out:
-        arr = np.array(pal, dtype=np.int32)
-        pal_decomp.append((
-            (arr & 0x1F).astype(np.float64),
-            ((arr >> 5) & 0x1F).astype(np.float64),
-            ((arr >> 10) & 0x1F).astype(np.float64),
-        ))
-
-    for p in range(num_palettes):
-        mask = (assignments == p)
-        if not mask.any():
-            continue
-        idxs = np.where(mask)[0]
-        pr, pg, pb = pal_decomp[p]
-
-        t_r = tr[idxs]
-        t_g = tg[idxs]
-        t_b = tb[idxs]
-
-        dist = _weighted_dist_sq(
-            t_r[:, :, None], t_g[:, :, None], t_b[:, :, None],
-            pr[None, None, :], pg[None, None, :], pb[None, None, :]
-        )
-        dist[:, :, 0] = np.inf  # never map pixels to transparent slot
-        indexed_tiles[idxs] = dist.argmin(axis=2).astype(np.uint8)
-
-    indexed_tiles = indexed_tiles.reshape(n_tiles, tile_h, tile_w)
-    return palettes_out, indexed_tiles, tile_pal_ids
+    """BGR555 entry point returning palettes, indexed tiles and sub-palette IDs."""
+    tiles = np.stack(_bgr555_to_components(snes_tiles), axis=-1).astype(np.float32)
+    tiles = tiles.reshape(len(snes_tiles), -1, 3)
+    palettes = fit_tile_palettes(tiles, num_palettes, colors_per_palette, trans_color or 0)
+    indices, labels = map_tiles(tiles, palettes)
+    return palettes, indices.reshape(snes_tiles.shape), labels
 
 
 # ---------------------------------------------------------------------------

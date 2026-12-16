@@ -91,44 +91,27 @@ def reconstruct_image(tile_bytes, map_bytes, pal_bytes, width=256, height=160):
     # Parse palette
     pal_rgb = parse_palette(pal_bytes)
 
-    # Decode tiles to RGB
     tiles_raw = np.frombuffer(tile_bytes, dtype=np.uint8).reshape(num_tiles, BYTES_PER_TILE)
-
-    # Get per-tile palette offsets from tilemap
-    tilemap = np.frombuffer(map_bytes[:tiles_w * tiles_h * 2], dtype=np.uint16)
+    tilemap = np.frombuffer(map_bytes[:tiles_w * tiles_h * 2], dtype='<u2')
     tile_indices = tilemap & 0x3FF
-    pal_nums = (tilemap >> 10) & 0x7
-    h_flip = (tilemap >> 14) & 1
-    v_flip = (tilemap >> 15) & 1
 
-    # Reconstruct image tile by tile with per-tilemap-entry palette offsets
+    # Decode all valid map entries in one batch. Reused tiles may have a
+    # different palette or orientation at each position. Leave gaps black.
     img = np.zeros((height, width, 3), dtype=np.float32)
-    for ty in range(tiles_h):
-        for tx in range(tiles_w):
-            map_idx = ty * tiles_w + tx
-            if map_idx >= len(tilemap):
-                continue
-            tidx = int(tile_indices[map_idx])
-            if tidx >= num_tiles:
-                continue
+    positions = np.flatnonzero(tile_indices < num_tiles)
+    if not len(positions):
+        return img
+    entries = tilemap[positions]
+    pal_offsets = ((entries >> 10) & 7) * 16
+    rgb = decode_tiles_4bpp_rgb(
+        tiles_raw[tile_indices[positions]], pal_rgb, pal_offsets).reshape(-1, 8, 8, 3)
+    h_flip = (entries & 0x4000) != 0
+    v_flip = (entries & 0x8000) != 0
+    rgb[h_flip] = rgb[h_flip, :, ::-1]
+    rgb[v_flip] = rgb[v_flip, ::-1, :]
 
-            # Get palette offset for this tilemap entry
-            pal_offset = int(pal_nums[map_idx]) * 16
-
-            # Re-decode this specific tile with its palette
-            tile_raw = tiles_raw[tidx:tidx+1]  # (1, 32)
-            tile_pal = np.array([pal_offset], dtype=np.uint16)
-            tile_rgb_data = decode_tiles_4bpp_rgb(tile_raw, pal_rgb, tile_pal)
-            tile_rgb = tile_rgb_data[0].reshape(8, 8, 3)
-
-            if h_flip[map_idx]:
-                tile_rgb = tile_rgb[:, ::-1, :]
-            if v_flip[map_idx]:
-                tile_rgb = tile_rgb[::-1, :, :]
-
-            y0, x0 = ty * 8, tx * 8
-            img[y0:y0+8, x0:x0+8, :] = tile_rgb
-
+    grid = img[:tiles_h * 8, :tiles_w * 8].reshape(tiles_h, 8, tiles_w, 8, 3)
+    grid[positions // tiles_w, :, positions % tiles_w] = rgb
     return img
 
 

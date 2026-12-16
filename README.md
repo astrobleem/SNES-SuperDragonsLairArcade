@@ -77,7 +77,7 @@ python converter/gui.py
 - **Side-by-side preview** — source frame alongside the SNES 4BPP tile reconstruction, updated live as you adjust settings
 - **Frame scrubber** — drag to navigate through chapter frames, or use arrow keys for single-frame stepping
 - **Quality controls** — dithering method (none / Floyd-Steinberg / ordered Bayer), palette count (1-8 sub-palettes), max tile count, grayscale mode, shared palette (per-chapter temporal stability), and palette optimization method (K-Means or Tile-Aware)
-- **Per-segment quality** — split a chapter into segments with independent quality settings; tweak dithering for a dark scene while keeping defaults elsewhere
+- **Segment presets** — preview different quality settings while scrubbing a chapter. Generate applies the current controls to all selected scenes.
 - **Segment save/load** — export segment layouts to JSON files and reload them later
 - **Animated clip preview** — render and play back ~2 seconds of converted frames to see how settings look in motion
 - **Full pipeline execution** — run extraction, audio conversion, tile conversion, and .msu packaging with progress tracking and ETA
@@ -92,13 +92,15 @@ python converter/gui.py
 
 ### Tile-Aware Palette Optimization
 
-The MSU-1 video pipeline includes a tile-aware palette optimizer that jointly optimizes tile-to-palette assignment and palette colors simultaneously, using perceptual color weighting and iterative refinement. Compared to the previous K-Means approach (which assigned tiles to palettes once and never revisited), the tile-aware method produces significantly better color reproduction — especially in scenes with complex lighting and color gradients.
+The converter defaults to **Tile-Aware, 8 palettes, 512 tiles, no dithering**. It measures each tile against the colors the SNES will actually display. Each palette has 15 opaque colors plus the reserved transparent slot. Reusing a tile horizontally or vertically flipped saves space without losing detail. When the image still exceeds 512 tiles, the encoder compares replacements to the original RGB pixels at every position that uses the pattern.
 
-A spatial smoothing pass runs after palette assignment, reassigning tiles to match their neighbors' sub-palette when the error cost is acceptable (threshold: Euler's number *e*). This eliminates visible 8x8 block artifacts in smooth gradient regions like skies and lighting effects, where adjacent tiles would otherwise land on different sub-palettes and create jarring color discontinuities at tile boundaries.
+For shots with a mostly static background, try **Shared Palette** to reduce flicker. The converter samples up to 20 frames across the chapter. A chapter with several different lighting conditions may benefit from the default per-frame palettes. Ordered and Floyd–Steinberg dithering remain available for gradients.
 
-The VRAM tile budget has also been raised from 384 to 512 tiles per frame, making full use of the SNES VRAM allocation and reducing lossy tile merging.
+[Rebuild the video from existing frames](BUILD.md#re-encode-existing-frames) to apply these changes. An existing `.msu` keeps its old picture until you regenerate it.
 
-**Throne Room** — Source | K-Means 384 tiles (old) | Tile-Aware 512 tiles (new):
+The following comparisons show earlier versions of the encoder. The left panel of each image supplies the original RGB pixels for the video quality tests.
+
+**Throne Room** — Source | K-Means 384 tiles | Earlier Tile-Aware 512 tiles
 
 ![Throne Room comparison](docs/images/palette_comparison_thrn_enter_room.png)
 

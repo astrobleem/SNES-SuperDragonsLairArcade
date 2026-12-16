@@ -8,6 +8,7 @@ __version__ = "0.1"
 Package multiple animation chapters and their audio into a single MSU-1 data file.
 """
 
+import json
 import logging
 import os
 import sys
@@ -195,7 +196,17 @@ class Chapter:
             logging.error('Invalid chapter id in id-file %s.' % idFile)
             sys.exit(1)
 
-        self.frames = [Frame(os.path.splitext(frameBaseFile)[0], self.path, options) for root, dirs, files in os.walk(self.path) for frameBaseFile in sorted(files) if frameBaseFile.find("gfx_video.tiles") >= 0]
+        # A shorter re-extraction can leave old tiles at the end of a scene.
+        # Only newly encoded chapters have a manifest. Keep legacy tiles-only
+        # builds working without requiring PNGs or an encoder installation.
+        manifest = os.path.join(self.path, '.msu-encoder.json')
+        if os.path.isfile(manifest):
+            with open(manifest) as source:
+                frame_names = [entry[0] for entry in json.load(source)['frames']]
+        else:
+            frame_names = sorted(f for f in os.listdir(self.path) if f.endswith('.gfx_video.tiles'))
+        self.frames = [Frame(os.path.splitext(name)[0], self.path, options)
+                       for name in frame_names]
 
         if self.frames:
             self.frames.append(self.frames[-1])
@@ -219,6 +230,11 @@ class Frame:
             self.tilemap = tempFile.read()
         with getInFile('%s%s.palette' % (path, frameFileBase)) as tempFile:
             self.palette = tempFile.read()
+        if options.get('bpp') == 4:
+            if (not 0 < len(self.tiles) <= 512 * 32 or len(self.tiles) % 32
+                    or not 0 < len(self.palette) <= 8 * 32 or len(self.palette) % 32
+                    or len(self.tilemap) != 32 * 20 * 2):
+                sys.exit(f"Invalid 4bpp MSU frame sizes for {path}{self.name}. Reconvert this chapter.")
         self.length = len(self.tiles) + len(self.tilemap) + len(self.palette)
 
 

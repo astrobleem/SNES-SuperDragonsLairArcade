@@ -26,7 +26,7 @@ The project uses a standard `make` based build system that orchestrates several 
     *   `xmlsceneparser.py`: Converts DirkSimple XML scenes to assembly event scripts.
     *   `msu1blockwriter.py`: Packages video tile data for MSU-1.
 4.  **MSU-1 Video Pipeline:**
-    *   `generate_msu_data.py`: Orchestrates the full video conversion pipeline. Source video is Daphne `.m2v` segments (interlaced MPEG-2) in `data/laserdisc/segments/`, mapped via the framefile `data/laserdisc/dlcdrom.TXT`. **No intermediate MP4 or CUDA acceleration** — CPU-only ffmpeg decode with `yadif→fps→trim→setpts` filter chain for frame-accurate extraction from interlaced source.
+    *   `generate_msu_data.py`: Orchestrates the full video conversion pipeline. Source video is Daphne `.m2v` segments (interlaced MPEG-2) in `data/laserdisc/DLCDROM/`, mapped via the framefile `data/laserdisc/framefile/dlcdrom.TXT`. **No intermediate MP4 or CUDA acceleration** — CPU-only ffmpeg decode with `yadif→fps→trim→setpts` filter chain for frame-accurate extraction from interlaced source.
     *   `tools/paths.py`: Shared path resolution module used by all Python scripts. Configurable via `project.conf` or environment variables — no hardcoded machine-specific paths.
     *   `lua_scene_exporter.py`: Exports DirkSimple game.lua scene data to XML events. Resolves frame timing for noseek sequences via timeout + action predecessor chains.
     *   `generate_segment_timing.py`: One-time tool to generate `data/segment_timing.json` from the Daphne framefile + ffprobe.
@@ -34,13 +34,13 @@ The project uses a standard `make` based build system that orchestrates several 
 
 ## Daphne Video Source & MSU-1 Generation
 
-The game's FMV comes from **Daphne laserdisc emulator** rip files — 204 `.m2v` video segments and paired `.ogg` audio segments. These are mapped by a framefile (`data/laserdisc/dlcdrom.TXT`) that associates laserdisc frame ranges with segment files.
+The game's FMV comes from **Daphne laserdisc emulator** rip files — 204 `.m2v` video segments and paired `.ogg` audio segments. These are mapped by a framefile (`data/laserdisc/framefile/dlcdrom.TXT`) that associates laserdisc frame ranges with segment files.
 
 ### Prerequisites
-- Daphne `.m2v` and `.ogg` segment files in `data/laserdisc/segments/` (see `data/laserdisc/README.md`)
-- Daphne framefile at `data/laserdisc/dlcdrom.TXT`
+- Daphne `.m2v` and `.ogg` segment files in `data/laserdisc/DLCDROM/` (see `data/laserdisc/README.md`)
+- Daphne framefile at `data/laserdisc/framefile/dlcdrom.TXT`
 - Segment timing data at `data/segment_timing.json` (generate once: `python3 tools/generate_segment_timing.py`)
-- ffmpeg on PATH (or configured via `project.conf` — see `project.conf.example`), superfamiconv.exe
+- ffmpeg on PATH (or configured via `project.conf` — see `project.conf.example`), NumPy and Pillow
 
 ### Full Regeneration Pipeline
 ```bash
@@ -59,18 +59,32 @@ wsl -e bash -c "cd <wsl-project-root> && python3 tools/generate_msu_data.py --cl
 > [!IMPORTANT]
 > Step 2 (`make clean`) deletes `data/chapters/` which contains extracted video frames. Always run MSU generation (step 3) AFTER the final build, or use `make` without `clean`.
 
+### Re-encode existing frames
+
+If `data/chapters/` already contains full-color `*.gfx_video.png` frames and chapter IDs, run this from the project root. Keep the existing PCM tracks. The command skips disc access and uses the existing audio.
+
+```powershell
+uv run --with Pillow --with numpy python tools/generate_msu_data.py --skip-extract --skip-audio --workers 8
+```
+
+The GUI equivalent is **All Scenes** with **Convert** and **Package** enabled and **Extract**, **Audio** and **Clean** unchecked. The new defaults are Tile-Aware, eight palettes, 512 tiles and no dithering. After conversion, use the new `distribution/SuperDragonsLairArcade.msu` with the existing ROM and audio. If the PNGs are missing or were extracted as indexed-color images, use the full regeneration pipeline above.
+
+The first run replaces old conversions. Later runs reuse a chapter only when the encoder version, quality settings, frame list, file sizes and modification times match and the output files are present with valid sizes. To force a conversion from existing RGB frames, add `--clean` **together with** `--skip-extract --skip-audio`. Changing the scale mode or aspect ratio requires fresh extraction.
+
+Run the video tests from the project root with `python -m unittest discover -s tools -p "test_msu*.py" -v`. The tests use the three source panels in `docs/images/` and synthetic frames. No disc files are required.
+
 ### Frame Extraction Details
 Each `.m2v` segment is decoded with this ffmpeg filter chain (no seeking, no CUDA):
 ```
-yadif,fps=24000/1001,trim=start=X:duration=Y,setpts=PTS-STARTPTS,scale=256:192
+yadif,fps=24000/1001,trim=start=X:duration=Y,setpts=PTS-STARTPTS,scale=256:160
 ```
 - **yadif**: Deinterlaces 29.97fps interlaced MPEG-2
 - **fps=24000/1001**: Converts to 23.976fps (laserdisc rate) before trimming
 - **trim**: Selects exact frame range (no `-ss` seeking for accuracy)
-- Output: 16-color paletted 256x192 PNGs
+- Output is 256×160 RGB PNGs. Color reduction happens during SNES encoding.
 
 ### Frame Inspection
-After extraction, frames are copied to `data/videos/frames/{chapter_name}/` for per-chapter visual debugging.
+Open `data/chapters/{chapter_name}/*.gfx_video.png` or use the converter GUI. Previewing a frame or clip leaves the packaged conversion files untouched.
 
 ## The Makefile Explained
 
