@@ -1,0 +1,42 @@
+name: Publish Super Dragon's Lair Arcade rom-v0.3
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/publish-rom-v0.3.yml"]
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'astrobleem/SNES-SuperDragonsLairArcade' && github.event.before == '75a36ff1e7547551a400ea2d8327fa3d8c730b32'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the tested ROM, publish it and compare the public download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: astrobleem/SNES-SuperDragonsLairArcade
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/git/blobs/643000bf4269f999395162b31223fdb1048a979d" > candidate.json
+          jq -er '.content' candidate.json | base64 --decode > SuperDragonsLairArcade.sfc
+          echo "956b13d0f830b76b634282c34a35333c94fd075ff962e461349ba8f0b4fdafac  SuperDragonsLairArcade.sfc" | sha256sum --check
+          cat >notes.md <<'NOTES'
+          [**Download SuperDragonsLairArcade.sfc**](https://github.com/astrobleem/SNES-SuperDragonsLairArcade/releases/download/rom-v0.3/SuperDragonsLairArcade.sfc)
+          
+          **Already playing?** Replace only `SuperDragonsLairArcade.sfc`. Leave the MSU video, numbered PCM tracks and saves in the game folder. No conversion is needed for this update.
+          
+          The new HUD puts the room, hearts, score and next move above the movie. Each bright heart is one life. Follow the D-pad arrow or press A, B, X or Y for the sword. When two moves appear together, either works. The bars count down until the move closes.
+          
+          **First install** — Use the [build and conversion guide](https://github.com/astrobleem/SNES-SuperDragonsLairArcade/blob/rom-v0.3/BUILD.md) with your own media. The download contains only the ROM. MSU video and PCM audio are required.
+          
+          Tested in Snes9x with generated video across 258 prompts and 14 late transitions, including pause, alternate moves and the sword controls. This build still needs a physical console test.
+          
+          SHA-256 of the ROM
+          
+          `956b13d0f830b76b634282c34a35333c94fd075ff962e461349ba8f0b4fdafac`
+          NOTES
+          gh release create rom-v0.3 --target 75a36ff1e7547551a400ea2d8327fa3d8c730b32 --title "Super Dragon's Lair Arcade v0.3 – Move HUD" --notes-file notes.md --latest SuperDragonsLairArcade.sfc
+          gh release view rom-v0.3 --json url,assets --jq '{url,files:[.assets[]|{name,size,digest}]}'
+          curl -fsSL --retry 5 --retry-all-errors --max-time 50 'https://github.com/astrobleem/SNES-SuperDragonsLairArcade/releases/download/rom-v0.3/SuperDragonsLairArcade.sfc' -o download.sfc
+          cmp SuperDragonsLairArcade.sfc download.sfc
+          echo "956b13d0f830b76b634282c34a35333c94fd075ff962e461349ba8f0b4fdafac  download.sfc" | sha256sum --check
