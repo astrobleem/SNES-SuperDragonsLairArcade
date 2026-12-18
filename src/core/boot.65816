@@ -51,6 +51,9 @@ core.boot.init:
     jsr core.irq.init
 	jsr core.dma.init
 	jsr core.oam.init
+    rep #$31
+    stz.w moveHud.active
+    stz.w moveHud.lives
 	jsr core.screen.init
 	jsr core.object.init
     jsr core.persistency.init
@@ -67,7 +70,12 @@ core.boot.mainLoop:
     trb.w GLOBAL.pendingTrigger
     sta.w inputDevice.trigger
 	jsr core.oam.play
+    rep #$31
+    stz.w moveHud.input
+    lda #$ffff
+    sta.w moveHud.endFrame
 	jsr core.object.play
+    jsr moveHud.draw
 
 	bra core.boot.mainLoop
 .ends

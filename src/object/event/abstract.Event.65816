@@ -69,6 +69,7 @@ EventResult.restartchapter:
 
 EventResult.lastcheckpoint:
   .dw RESULT_MAGIC
+  jsr moveHud.miss
   CALL Player.loseLife.MTD event.player
   bcc _lastcheckpoint.alive
 
@@ -107,8 +108,6 @@ _lastcheckpoint.foundCP:
   pha
   NEW Script.CLS.PTR oopCreateNoPtr
   pla
-  NEW Sprite.life_dirk.CLS.PTR oopCreateNoPtr 195 36 SPRITE.LIFE_COUNTER.MAX_AGE
-  NEW Sprite.life_counter.CLS.PTR oopCreateNoPtr 220 36 SPRITE.LIFE_COUNTER.MAX_AGE
   rts
 
   CLASS abstract.Event

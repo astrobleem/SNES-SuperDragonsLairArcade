@@ -34,12 +34,11 @@
   lda.w windowMainscreen
   sta this.buffer.windowMainscreen
 
-  ;enable window masking on bg1,2, backdrop color, color window
+  ; Hide only the film above and below the 160 video lines.
   lda #(W12SEL_BG2_W1_ENABLE | W12SEL_BG1_W1_ENABLE)
   sta.w window12Sel
 
-  lda #(WOBJSEL_COL_W1_ENABLE | WOBJSEL_COL_W1_ENABLE)
-  sta.w windowObjSel
+  stz.w windowObjSel
 
   lda #(T_BG2_ENABLE | T_BG1_ENABLE)
   sta.w windowMainscreen

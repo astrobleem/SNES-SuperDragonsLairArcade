@@ -946,33 +946,25 @@ T_sceneName.32:
 
 T_pause:
     .db TC_pos
-    .dw $0046
-    .db "====== PAUSED ======"
-    .db TC_pos
     .dw $0081
     .db "SCENE: ",TC_iSub
     .dw GLOBAL.pauseSceneNameIdx
     .db TC_pos
-    .dw $00E1
-    .db "SCORE:",TC_dToS
-    .dw GLOBAL.CORE.STRING.argument.0
-    .db GLOBAL.CORE.STRING.argument.0>>16,2
-    .db "000  LIVES:",TC_dToS
-    .dw GLOBAL.CORE.STRING.argument.1
-    .db GLOBAL.CORE.STRING.argument.1>>16,1
-    .db TC_pos
-    .dw $0121
+    .dw $00C1
     .db "CREDITS:",TC_dToS
     .dw GLOBAL.credits
     .db GLOBAL.credits>>16,1
     .db TC_pos
-    .dw $01A1
-    .db "------ DEBUG ------"
+    .dw $0141
+    .db "A B X Y    SWORD"
     .db TC_pos
-    .dw $01E1
+    .dw $0181
+    .db "START RESUME   SELECT COIN"
+    .db TC_pos
+    .dw $0201
     .db "CHAPTER:",TC_hToS
-    .dw GLOBAL.CORE.STRING.argument.2
-    .db GLOBAL.CORE.STRING.argument.2>>16,2
+    .dw GLOBAL.currentChapter
+    .db GLOBAL.currentChapter>>16,2
     .db "  FRAME:",TC_hToS
     .dw GLOBAL.currentFrame
     .db GLOBAL.currentFrame>>16,2

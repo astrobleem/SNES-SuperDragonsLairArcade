@@ -49,7 +49,8 @@ _pause.doPause:
 		  lda #PAUSE.BRIGHTNESS
 		  CALL Brightness.fadeTo.MTD this.brightness
 		  rep #$31
-		  lda.w #(JOY_DIR_LEFT | JOY_DIR_RIGHT | JOY_BUTTON_A | JOY_BUTTON_B) ~$ffff
+		  ; A frozen prompt must never consume a move, including Up or Down.
+		  lda.w #(JOY_BUTTON_START | JOY_BUTTON_SELECT)
 		  ldx #INPUT.DEVICE.ID.0
 		  jsr core.input.setMask
 
@@ -77,38 +78,14 @@ _pause.sceneValid:
 		  adc #T_sceneName.1.PTR
 		  sta.w GLOBAL.pauseSceneNameIdx
 
-		  ;push print args onto stack (deepest=arg.2, shallowest=arg.0)
-		  ;arg.2 = chapter
-		  rep #$31
-		  lda.w GLOBAL.currentChapter
-		  pha
-
-		  ;arg.1 = lives, arg.0 = score (from Player singleton)
-		  sep #$20
-		  jsr abstract.Iterator.reset
-		  lda.b #OBJID.Player
-		  jsr abstract.Iterator.each.byId
-		  bcc _pause.noPlayer
-		    rep #$31
-		    CALL Player.getLifeCount.MTD iterator.target
-		    pha
-		    CALL Player.getScore.MTD iterator.target
-		    pha
-		    bra _pause.printOverlay
-_pause.noPlayer:
-		  rep #$31
-		  pea 0
-		  pea 0
-
-_pause.printOverlay:
-		  ;draw pause overlay (print reads args from stack into argument.0-2)
+_pause.refresh:
+		  lda.w GLOBAL.credits
+		  sta.b this.creditsShown
+		  ; The HUD keeps displaying the score and hearts while paused.
 		  CALL Background.textlayer.8x8.clear.MTD this.textlayer
 		  lda #T_pause.PTR
 		  CALL Background.textlayer.8x8.print.MTD this.textlayer
 		  CALL Background.textlayer.8x8.flush.MTD this.textlayer
-		  pla
-		  pla
-		  pla
 		  jmp _pause.noPauseToggle
 
 _pause.doUnpause:
@@ -126,7 +103,7 @@ _pause.doUnpause:
 		  lda.b this.screenMode.saved
 		  sta.w ScreenMode
 
-		  ;clear BG3 from MainScreen
+		  ; Hide BG3 without changing the current video buffer.
 		  lda.w MainScreen
 		  and.b #T_BG3_ENABLE ~$ff
 		  sta.w MainScreen
@@ -136,21 +113,28 @@ _pause.doUnpause:
 		  jsr core.input.resetMask
 
 _pause.noPauseToggle:
-;sometimes, msu1 video keeps on playing even if paused, so we just keep on calling pause until it registers (bad hack).
   sep #$20
   lda this.status
-  beq +
+  beq _pause.done
+    ; SELECT is still handled by Event.chapter. Redraw once it adds a coin.
+    rep #$31
+    lda.w GLOBAL.credits
+    cmp.b this.creditsShown
+    beq +
+      jmp _pause.refresh
++   sep #$20
+    ; Keep the audio muted while paused.
     lda.w FrameCounter
     and #$1f
-    bne +
+    bne _pause.done
 
     jsr abstract.Iterator.reset
     lda.b #OBJID.Msu1
     jsr abstract.Iterator.each.byId
-    bcc +
+    bcc _pause.done
       CALL Msu1.pause.MTD iterator.target
 
-+
+_pause.done:
   rts
 
   CLASS Pause

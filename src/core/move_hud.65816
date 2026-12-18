@@ -1,0 +1,396 @@
+; Compact top-border prompts based on Super Don Quix-Ote's OBJ overlay.
+.include "src/core/move_hud.h"
+.include "build/move-hud/layout.inc"
+
+.section "move HUD assets" superfree
+moveHud.tiles:
+  .incbin "build/move-hud/tiles.bin"
+moveHud.tiles.end:
+moveHud.colors:
+  .incbin "build/move-hud/palette.bin"
+moveHud.colors.end:
+moveHud.oam:
+  .incbin "build/move-hud/oam.bin"
+moveHud.blank:
+  .rept 128
+    .db 0, 239, 0, 0
+  .endr
+  .dsb 32, 0
+.ends
+
+.section "move HUD"
+
+; One copy of the atlas per MSU session. Reserve the tiles so the BG3
+; pause overlay and video framebuffers cannot overwrite them.
+moveHud.begin:
+  rep #$31
+  stz.w moveHud.input
+  lda.w moveHud.active
+  bne _alreadyRunning
+  lda #$100
+  ldy #$c000
+  ldx #moveHud.tiles.end-moveHud.tiles
+  jsr core.vram.allocate
+  bcc _noTiles
+  cpx #$c000
+  beq +
+    jsr core.vram.deallocate
+_noTiles:
+    pea moveHud.tiles.end-moveHud.tiles
+    TRIGGER_ERROR E_OutOfVram
++ sep #$20
+  sta.w moveHud.vramId
+  stz.w GLOBAL.oamUploadFlag
+  lda #OBJSEL_BASE_C000 | OBJSEL_SPRITES_8X8_16X16
+  sta.w ObjSel
+  lda.w MainScreen
+  ora #T_OBJ_ENABLE
+  sta.w MainScreen
+  rep #$31
+  stz.w moveHud.paused
+  stz.w moveHud.flash
+  lda #1
+  sta.w moveHud.active
+  sta.w moveHud.loadAtlas
+  sta.w moveHud.loadColors
+_alreadyRunning:
+  ; Chapter boundaries can cancel an in-flight OAM transfer.
+  lda #$ffff
+  sta.w moveHud.layout
+  rts
+
+moveHud.stop:
+  php
+  rep #$31
+  lda.w moveHud.active
+  beq +
+  stz.w moveHud.active
+  stz.w moveHud.input
+  sep #$20
+  lda.w moveHud.vramId
+  jsr core.vram.deallocate
+  jsr moveHud.hideAll
++ plp
+  rts
+
+moveHud.hideAll:
+  sep #$20
+  tsx
+  lda #DMA_TRANSFER.OAM
+  pha
+  pea moveHud.blank
+  lda #:moveHud.blank
+  pha
+  pea 0
+  pea 544
+  jsr core.dma.registerTransfer
+  txs
+  rts
+
+; A = visible input, X/Y = [start,end). Each active event contributes
+; only on this tick. Where cues overlap, time the earliest deadline.
+moveHud.show:
+  .ACCU 16
+  ora.w moveHud.input
+  sta.w moveHud.input
+  cpy.w moveHud.endFrame
+  bcs +
+  stx.w moveHud.startFrame
+  sty.w moveHud.endFrame
++ rts
+
+moveHud.good:
+  lda #CPUI.GOOD
+  bra _feedback
+moveHud.miss:
+  lda #CPUI.MISS
+_feedback:
+  sta.w moveHud.feedback
+  lda #12
+  sta.w moveHud.flash
+  stz.w moveHud.input
+  rts
+
+; Upload only on changes. A full queue leaves the corresponding flag set
+; so even a paused frame can retry on the next object tick.
+moveHud.draw:
+  php
+  rep #$31
+  lda.w moveHud.active
+  bne +
+    plp
+    rts
++ lda.w moveHud.loadAtlas
+  beq _checkColors
+  sep #$20
+  tsx
+  lda #DMA_TRANSFER.VRAM
+  pha
+  pea moveHud.tiles
+  lda #:moveHud.tiles
+  pha
+  pea $c000
+  pea moveHud.tiles.end-moveHud.tiles
+  jsr core.dma.registerTransfer
+  txs
+  bcc _defer
+  jsr moveHud.hideAll
+  bcc _defer
+  rep #$31
+  stz.w moveHud.loadAtlas
+_checkColors:
+  lda.w moveHud.loadColors
+  beq _choose
+  sep #$20
+  tsx
+  lda #DMA_TRANSFER.CGRAM
+  pha
+  pea moveHud.colors
+  lda #:moveHud.colors
+  pha
+  pea $0100
+  pea moveHud.colors.end-moveHud.colors
+  jsr core.dma.registerTransfer
+  txs
+  bcs +
+_defer:
+    plp
+    rts
++ rep #$31
+  stz.w moveHud.loadColors
+_choose:
+  jsr moveHud.which
+  cmp.w moveHud.layout
+  bne _copyLayout
+  lda.w moveHud.meter
+  cmp.w moveHud.lastMeter
+  bne _refreshValues
+  lda.w moveHud.score
+  cmp.w moveHud.lastScore
+  bne _refreshValues
+  jsr moveHud.headerKey
+  cmp.w moveHud.lastHeader
+  bne _refreshValues
+  plp
+  rts
+
+_copyLayout:
+  sta.w moveHud.layout
+  tax
+  ldy #0
+  .define pairOffset 0
+- .rept 8
+    lda.l moveHud.oam+pairOffset,x
+    sta.w GLOBAL.oamBuffer&$ffff+pairOffset,y
+    .redefine pairOffset pairOffset+2
+  .endr
+  .undefine pairOffset
+  txa
+  clc
+  adc #16
+  tax
+  tya
+  clc
+  adc #16
+  tay
+  cpy #CPUI.SIZE
+  bcc -
+
+_refreshValues:
+  jsr moveHud.headerKey
+  sta.w moveHud.lastHeader
+  and #$ff
+  bne +
+    inc a
++ ldy #CPUI.ZERO
+- cmp #10
+  bcc +
+  sbc #10
+  iny
+  bra -
++ sep #$20
+  clc
+  adc #CPUI.ZERO
+  sta.w GLOBAL.oamBuffer&$ffff+CPUI.ROOM+6
+  tya
+  sta.w GLOBAL.oamBuffer&$ffff+CPUI.ROOM+2
+
+  ; The game stores score in thousands. Keep the three trailing zero tiles.
+  rep #$31
+  lda.w moveHud.score
+  sta.w moveHud.lastScore
+  ldx #0
+_scoreDigit:
+  ldy #CPUI.ZERO
+- cmp.l moveHud.places,x
+  bcc +
+  sbc.l moveHud.places,x
+  iny
+  bra -
++ pha
+  tya
+  sep #$20
+  sta.w GLOBAL.oamBuffer&$ffff+CPUI.SCORE+2,x
+  rep #$31
+  pla
+  inx
+  inx
+  inx
+  inx
+  cpx #16
+  bcc _scoreDigit
+  ldy.w moveHud.lives
+  ldx #0
+  sep #$20
+- lda #$3a                         ; unlit heart
+  cpy #0
+  beq +
+    lda #$36                       ; ruby
+    dey
++ sta.w GLOBAL.oamBuffer&$ffff+CPUI.LIVES+3,x
+  inx
+  inx
+  inx
+  inx
+  cpx #24
+  bcc -
+
+  rep #$31
+  lda.w moveHud.meter
+  sta.w moveHud.lastMeter
+  beq _upload
+  tay
+  sep #$20
+  ldx #0
+- lda #$3a                         ; dim ends disappear towards the icon
+  cpy #0
+  beq +
+    dey
+    lda.w moveHud.meter
+    cmp #5
+    lda #$34                       ; sky
+    bcs +
+      lda #$36                     ; last quarter turns red
++ pha
+  txa
+  bit #4
+  beq +
+    pla
+    ora #$40
+    bra ++
++ pla
+++ sta.w GLOBAL.oamBuffer&$ffff+CPUI.METER+3,x
+  inx
+  inx
+  inx
+  inx
+  cpx #64
+  bcc -
+_upload:
+  sep #$20
+  tsx
+  lda #DMA_TRANSFER.OAM
+  pha
+  pea GLOBAL.oamBuffer
+  lda #RAM
+  pha
+  pea 0
+  pea CPUI.SIZE
+  jsr core.dma.registerTransfer
+  txs
+  bcs +
+    rep #$31
+    lda #$ffff
+    sta.w moveHud.layout
++ plp
+  rts
+
+moveHud.places:
+  .dw 1000, 0, 100, 0, 10, 0, 1, 0
+
+moveHud.headerKey:
+  .ACCU 16
+  lda.w GLOBAL.currentScene
+  and #$ff
+  xba
+  ora.w moveHud.lives
+  xba
+  rts
+
+moveHud.which:
+  stz.w moveHud.meter
+  lda.w moveHud.paused
+  beq +
+    lda #CPUI.PAUSED
+    rts
++ lda.w moveHud.input
+  bne _showCue
+  lda.w moveHud.flash
+  beq +
+    dec.w moveHud.flash
+    lda.w moveHud.feedback
+    rts
++ lda #CPUI.IDLE
+  rts
+
+_showCue:
+  stz.w moveHud.flash
+  ; 16 - floor(16 * elapsed / width), using four binary division steps.
+  ; Follow completed movie frames, independent of VBlank rate and seeks.
+  lda.w moveHud.endFrame
+  sec
+  sbc.w moveHud.startFrame
+  sta.w moveHud.width
+  lda.w GLOBAL.currentFrame
+  sec
+  sbc.w moveHud.startFrame
+  bcc _first
+  cmp.w moveHud.width
+  bcc +
+    lda #CPUI.IDLE
+    rts
++ ldx #4
+- asl a
+  bcs _subtract
+  cmp.w moveHud.width
+  bcc _nextBit
+_subtract:
+  sec
+  sbc.w moveHud.width
+  sec
+_nextBit:
+  rol.w moveHud.meter
+  dex
+  bne -
+_first:
+  lda #16
+  sec
+  sbc.w moveHud.meter
+  sta.w moveHud.meter
+
+  lda.w moveHud.input
+  ldx #0
+- cmp.l moveHud.cues,x
+  beq +
+  inx
+  inx
+  inx
+  inx
+  cpx #moveHud.cues.end-moveHud.cues
+  bcc -
+  stz.w moveHud.meter
+  lda #CPUI.IDLE
+  rts
++ lda.l moveHud.cues+2,x
+  rts
+moveHud.cues:
+  .dw JOY_DIR_UP, CPUI.UP
+  .dw JOY_DIR_DOWN, CPUI.DOWN
+  .dw JOY_DIR_LEFT, CPUI.LEFT
+  .dw JOY_DIR_RIGHT, CPUI.RIGHT
+  .dw JOY_BUTTON_A, CPUI.SWORD
+  .dw JOY_DIR_UP | JOY_DIR_LEFT, CPUI.UP_LEFT
+  .dw JOY_DIR_UP | JOY_DIR_RIGHT, CPUI.UP_RIGHT
+  .dw JOY_DIR_UP | JOY_BUTTON_A, CPUI.UP_SWORD
+moveHud.cues.end:
+.ends

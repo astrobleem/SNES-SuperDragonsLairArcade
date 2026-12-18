@@ -11,8 +11,11 @@
   sep #$20
   lda.b #PLAYER.LIFES.DEFAULT
   sta.b this.lifes
+  sta.w moveHud.lives
+  inc.w moveHud.lives       ; Dragon stores extra lives, not the current attempt.
   rep #$31
   stz.b this.score
+  stz.w moveHud.score
   rts
 
   /**
@@ -27,6 +30,7 @@
   bcc +
 	lda #9999
 + sta this.score
+  sta.w moveHud.score
   rts
 
   /**
@@ -77,6 +81,7 @@
 	rts
 
 + dec this.lifes
+  dec.w moveHud.lives
   clc
   rts
 
@@ -87,6 +92,8 @@
   METHOD setLifeCount
   sep #$20
   sta.b this.lifes
+  sta.w moveHud.lives
+  inc.w moveHud.lives       ; Dragon stores extra lives, not the current attempt.
   rep #$31
   rts
 

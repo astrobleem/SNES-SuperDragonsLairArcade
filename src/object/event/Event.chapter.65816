@@ -2,7 +2,6 @@
 * 
 */
 .include "src/object/event/Event.chapter.h"
-.include "src/object/sprite/up_arrow.h"
 .section "Event.chapter"
 
   METHOD init
@@ -22,17 +21,7 @@
   ;kill all pending events except self
   jsr abstract.Iterator.killOthers
 
-  ;dont kill hud sprites, just move offscreen
-  jsr abstract.Iterator.reset
--  
-  lda.w #OBJECT.PROPERTIES.isHud
-  jsr abstract.Iterator.each.byProperties
-  bcc +
-    lda #0
-    CALL Up_arrow.reset.MTD iterator.target 0 300
-    bra -
-+  
-
+  stz.w moveHud.input
   NEW Player.CLS.PTR event.player
 
   NEW Brightness.CLS.PTR this.brightness
@@ -40,6 +29,7 @@
   CALL Brightness.fadeTo.MTD this.brightness
 
   NEW Msu1.CLS.PTR event.msu1Handler
+  jsr moveHud.begin
 
   ; Last chapter argument is the first visible prompt frame + 1, or 0.
   lda OBJECT.CALL.ARG.6,s

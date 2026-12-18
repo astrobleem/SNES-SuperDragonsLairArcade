@@ -4,6 +4,12 @@
 
 This is a faithful recreation of the 1983 arcade classic — the legendary laserdisc adventure, now on your SNES, complete with authentic packaging and documentation that would feel right at home on a store shelf in 1993.
 
+## Updating the ROM
+
+Replace `SuperDragonsLairArcade.sfc` in your existing game folder. Keep the same MSU file, PCM tracks and saves. The move display is drawn by the ROM, so there is no video conversion step.
+
+The strip above the movie shows the room, lives, score and next move. Match the D-pad arrow or use a face button for the sword. When two moves appear together, either one works. The bars shrink toward the center as the input window closes. **GOOD** and **MISS** show the result.
+
 ## Gameplay
 
 [![Watch the trailer on YouTube](https://img.youtube.com/vi/5phvZVlBUNw/0.jpg)](https://youtu.be/5phvZVlBUNw)
@@ -11,6 +17,8 @@ This is a faithful recreation of the 1983 arcade classic — the legendary laser
 **[Watch the trailer on YouTube](https://youtu.be/5phvZVlBUNw)**
 
 ![Gameplay Preview](SomeGamePlay.gif)
+
+The trailer and GIF show the earlier on-screen arrows.
 
 ## What's in the Box
 

@@ -1,16 +1,10 @@
 .include "src/config/config.inc"
 
 .struct vars
-  sprite ds 4
   audio ds 4
-  age dw
   direction dw
-  wrongMask dw
+  hidden dw
   inputMask dw
-  scoreX dw
-  scoreY dw
-  branchImmediate db
-  hasTriggered db
 .endst
 
 ;zp-vars

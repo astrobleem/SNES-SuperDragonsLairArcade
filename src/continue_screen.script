@@ -24,6 +24,8 @@
   lda.w #OBJID.Pause
   jsr abstract.Iterator.kill.byId
 
+  jsr moveHud.stop
+
   ;pause MSU-1 video (keep frozen frame visible, stop DMA uploads)
   jsr abstract.Iterator.reset
   lda.w #OBJID.Msu1

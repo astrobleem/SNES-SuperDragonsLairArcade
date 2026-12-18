@@ -8,7 +8,7 @@
   brightness ds 4
   brightness.buffer db
   status db
-  wait db
+  creditsShown dw
   textlayer ds 4
   screenMode.saved db
 .endst

@@ -4,7 +4,7 @@ This document details the build process for **SNES-SuperDragonsLairArcade**, inc
 
 ## Build System Overview
 
-The project uses a standard `make` based build system that orchestrates several tools to convert assets and compile the code.
+Build the ROM on Linux or WSL with GNU Make, g++, Python 3, NumPy and Pillow. The makefile installs the bundled WLA binaries in `build/bin` and compiles the bundled BRR audio encoder there.
 
 > [!WARNING]
 > **WLA-DX Version:** This project requires **WLA-DX 9.3** (wlalink 5.6). Pre-built binaries are included in `tools/wla-dx-9.5-svn/`. Version 9.4+ breaks the build due to changed branch reference handling that causes FIX_REFERENCES errors on code with long macro expansions.
@@ -21,7 +21,7 @@ Running `make clean` removes the build directory and generated include lists. It
     *   `superfamiconv`: High-performance C++ tool for converting PNGs to SNES tiles/palettes (~100x faster than gracon.py).
     *   `gracon.py`: Legacy Python-based converter. Slower but functional.
 3.  **Asset Processors:**
-    *   `animationWriter_sfc.py`: Wraps `superfamiconv` to process animation folders (default pipeline).
+    *   `animationWriter_sfc.py`: Wraps `superfamiconv` to process animation folders when building with `USE_SUPERFAMICONV=1`.
     *   `xmlsceneparser.py`: Converts DirkSimple XML scenes to assembly event scripts.
     *   `msu1blockwriter.py`: Packages video tile data for MSU-1.
 4.  **MSU-1 Video Pipeline:**
@@ -82,6 +82,8 @@ PYTHONPATH=/path/to/py65:/path/to/py65816 python3 tools/check_msu_runtime.py
 ```
 
 ### SD2SNES and FXPAK playback
+
+The build draws the move strip from `tools/move_hud.py` and links its tiles, palettes and sprite layouts into the ROM. The test checks the strip above the video, including overlapping moves, countdown, feedback and pause. To check an upgrade, replace only the SFC in an existing game folder.
 
 The ROM uses the same MSU frame format and chapter numbering. To isolate runtime changes, try the rebuilt ROM with the matching existing video and audio first. Then swap in the re-encoded MSU file. A missing or stalled audio track stays muted so video can continue. The ROM retries bad frame headers and reports persistent errors with a hexadecimal error code and program counter.
 
@@ -174,7 +176,7 @@ The project uses 16 banks (1 MB), configured as HiROM+FastROM. ROM size byte in 
 ## Build Warnings That Are Normal
 *   `DIRECTIVE_ERROR` about redefined `__init`/`__play`/`__kill` — from CLASS macro in event files.
 *   `DISCARD` messages — unused event sections stripped by the `-d` linker flag.
-*   "Invalid Checksum" in emulators — checksums are hardcoded in the ROM header; this is expected.
+*   If the cartridge checksum fails, rebuild from a clean checkout. WLA writes the checksum into the HiROM header.
 
 ## Debugging Tips
 *   **Verbose Build:** Run `make -d` to see exactly why make is rebuilding a target.

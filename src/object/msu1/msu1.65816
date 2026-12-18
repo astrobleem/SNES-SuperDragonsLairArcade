@@ -89,8 +89,7 @@ _msu1FileOk:
   lda.b #BGMODE_MODE_1
   sta.w ScreenMode
 
-  lda #CGWSEL_CLIP_COL_INSIDE
-  sta.w colorAdditionSelect
+  stz.w colorAdditionSelect       ; Only mask video layers, never the OBJ strip.
   
   lda.w MainScreen
   and.b #(T_BG1_ENABLE | T_BG2_ENABLE | T_BG3_ENABLE | T_BG4_ENABLE) ~$ff
@@ -198,10 +197,7 @@ _playCycleDone:
     CALL Background.framebuffer.kill.MTD this.framebuffer.2.obj
 +
 
-  ;Reset colorAdditionSelect (CGWSEL) which was set to CGWSEL_CLIP_COL_INSIDE
-  ;during init.  VideoMask.kill restores window12Sel/windowObjSel/windowMainscreen,
-  ;but nobody restores colorAdditionSelect — leaving stale "clip to black" mode
-  ;that darkens subsequent screens (e.g., title_screen after attract mode).
+  jsr moveHud.stop
   sep #$20
   stz.w colorAdditionSelect
   rep #$31
@@ -950,12 +946,10 @@ _skipReady:
   ;re-apply window masking registers for VideoMask HDMA
   lda #(W12SEL_BG2_W1_ENABLE | W12SEL_BG1_W1_ENABLE)
   sta.w window12Sel
-  lda #(WOBJSEL_COL_W1_ENABLE | WOBJSEL_COL_W1_ENABLE)
-  sta.w windowObjSel
+  stz.w windowObjSel
   lda #(T_BG2_ENABLE | T_BG1_ENABLE)
   sta.w windowMainscreen
-  lda #CGWSEL_CLIP_COL_INSIDE
-  sta.w colorAdditionSelect
+  stz.w colorAdditionSelect       ; Only mask video layers, never the OBJ strip.
 
   rep #$31
   jsr _setVideoScroll
@@ -1270,6 +1264,9 @@ GLOBAL.checkFrameReached:
 */
   METHOD pause
   php
+  rep #$31
+  lda #1
+  sta.w moveHud.paused
   sep #$20
   lda.b #TRUE
   sta.b this.paused
@@ -1298,6 +1295,8 @@ GLOBAL.checkFrameReached:
 */
   METHOD resume
   php
+  rep #$31
+  stz.w moveHud.paused
   sep #$20
   stz.b this.paused
   lda.b this.nextChapterScheduled

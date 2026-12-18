@@ -7,24 +7,25 @@ linkdir := $(builddir)/lnk
 romext := sfc
 romfile := $(builddir)/SuperDragonsLairArcade.$(romext)
 
-linker := ./tools/wla-dx-9.5-svn/wlalink/wlalink
+wladir := tools/wla-dx-9.5-svn
+linker := $(builddir)/bin/wlalink
 linkflags := -dsr
 linkobjectfile := $(linkdir)/linkobjs.lst
 
-assembler := ./tools/wla-dx-9.5-svn/wla-65816
+assembler := $(builddir)/bin/wla-65816
 assemblerflags := -o
 
-spcasm = ./tools/wla-dx-9.5-svn/wla-spc700
+spcasm := $(builddir)/bin/wla-spc700
 spcflags = -o
 spclinkflags := -sb
 spclinkobjectfile := $(linkdir)/spclinkobjs.lst
 
-gfxconverter :=./tools/gracon.py
+gfxconverter := python3 ./tools/gracon.py
 
 # Allow switching to superfamiconv for faster builds
 # Set USE_SUPERFAMICONV=1 environment variable to enable
 ifdef USE_SUPERFAMICONV
-gfxconverter := ./tools/gfx_converter.py --tool superfamiconv --pad-to-32x32
+gfxconverter := python3 ./tools/gfx_converter.py --tool superfamiconv --pad-to-32x32
 endif
 
 verify := -verify on
@@ -36,21 +37,23 @@ gfx_directcolor_flags := $(verify) -optimize on -directcolor on -tilethreshold 1
 gfx_video_flags := $(verify) -optimize on -tilethreshold 13 -maxtiles 512 -palettes 8 -bpp 4 -mode bg
 gfx_sprite_flags := $(verify) -optimize on -tilethreshold 10 -palettes 2 -bpp 4 -mode sprite
 
-msu1converter := ./tools/msu1blockwriter.py
+msu1converter := python3 ./tools/msu1blockwriter.py
 msu1flags := -title "SUPER DRAGON'S LAIR"
 
-msu1audioconverter := ./tools/msu1pcmwriter.py
-songconverter := ./tools/mod2snes.py
+msu1audioconverter := python3 ./tools/msu1pcmwriter.py
+songconverter := python3 ./tools/mod2snes.py
 
 xmlchapterconverter := ./tools/xmlsceneparser.py
 
-animation_converter := ./tools/animationWriter.py
+animation_converter := python3 ./tools/animationWriter.py
 
 ifdef USE_SUPERFAMICONV
-animation_converter := ./tools/animationWriter_sfc.py
+animation_converter := python3 ./tools/animationWriter_sfc.py
 endif
 
-sound_converter := ./tools/snesbrr-2006-12-13/snesbrr.exe
+brrdir := tools/snesbrr-2006-12-13/src
+brrsrc := $(addprefix $(brrdir)/,base/FileStream.cpp base/MemoryStream.cpp base/OptionParser.cpp base/Stream.cpp base/StreamException.cpp brr/BrrCodec.cpp brr/main.cpp)
+sound_converter := $(builddir)/bin/snesbrr
 
 RD := $(RM) -r
 MD := mkdir -p
@@ -82,7 +85,7 @@ chapter_builddir := $(builddir)/$(datadir)/chapters
 
 
 
-sourcefiles := $(shell find $(sourcedir)/ -type f -name '*.$(asmsource)')
+sourcefiles := $(sort $(shell find $(sourcedir)/ -type f -name '*.$(asmsource)'))
 objects := $(addprefix $(builddir)/,$(patsubst %.$(asmsource), %.$(asmobj), $(sourcefiles)))
 configfiles := $(shell find $(sourcedir)/ -type f -name '*.inc' -o -name '*.opcodes' -o -name '*.registers')
 scriptfiles := $(shell find $(sourcedir)/ -type f -name '*.inc' -o -name '*.opcodes' -o -name '*.script') $(shell find $(datadir)/ -type f -name '*.inc' -o -name '*.opcodes' -o -name '*.script')
@@ -147,10 +150,27 @@ datafiles := $(converted_graphics) $(converted_sprite_animations) $(converted_bg
 builddirs := $(sort $(dir $(objects) $(datafiles)) $(linkdir))
 
 #link 65816 objects
-all: $(linkobjectfile)
+all: $(linkobjectfile) $(linker)
 	$(linker) $(linkflags) $(linkobjectfile) $(romfile)
 	$(MD) $(distdir)
 	cp $(romfile) $(distdir)/SuperDragonsLairArcade.sfc
+
+# Keep executables in build/ so a fresh checkout works without chmod on the source tree.
+$(assembler) $(spcasm): $(builddir)/bin/%: $(wladir)/%
+	install -D -m755 $< $@
+
+$(linker): $(wladir)/wlalink/wlalink
+	install -D -m755 $< $@
+
+$(sound_converter): $(brrsrc) $(wildcard $(brrdir)/*/*.h)
+	$(MD) $(@D)
+	$(CXX) -include cstring -Os -DNDEBUG -D__fastcall= -D_fileno=fileno -fpermissive -I$(brrdir) $(brrsrc) -o $@
+
+# The layouts and tile IDs are generated together. Only the HUD reads them.
+$(builddir)/src/core/move_hud.o: $(builddir)/move-hud/stamp
+$(builddir)/move-hud/stamp: tools/move_hud.py
+	python3 $< $(@D)
+	touch $@
 
 #create necessary directory substructure in build directory
 $(builddirs): $(chapterscripts) $(chapterfolder)/chapter_ld_frames.inc
@@ -163,11 +183,11 @@ $(linkobjectfile): $(objects)
 
 #compile 65816 assembler sourcefiles
 #Static Pattern Rules $(targets): target-pattern: target-prereqs
-$(objects): $(builddir)/%.$(asmobj): %.$(asmsource) %.$(asmheader) $(configfiles) $(scriptfiles) $(interfacefiles) $(inheritancefiles) $(datafiles) $(chapterfolder)/chapter_ld_frames.inc | $(builddirs)
+$(objects): $(builddir)/%.$(asmobj): %.$(asmsource) %.$(asmheader) $(configfiles) $(scriptfiles) $(interfacefiles) $(inheritancefiles) $(datafiles) $(chapterfolder)/chapter_ld_frames.inc $(assembler) | $(builddirs)
 	$(assembler) $(assemblerflags) $< $@
 
 #link spc700 objects
-$(spcbin): $(spclinkobjectfile)
+$(spcbin): $(spclinkobjectfile) $(linker)
 	$(linker) $(spclinkflags) $(spclinkobjectfile) $(spcbin)
 
 #create spc700 object linkfile
@@ -176,7 +196,7 @@ $(spclinkobjectfile): $(spcobjects)
 	$(foreach obj, $(spcobjects), $(shell echo "$(obj)" >> $(spclinkobjectfile)))
 
 #compile spc700 assembler sourcefiles
-$(spcobjects): $(builddir)/%.$(spcobject): %.$(spcsource) | $(builddirs)
+$(spcobjects): $(builddir)/%.$(spcobject): %.$(spcsource) $(spcasm) | $(builddirs)
 	$(spcasm) $(spcflags) $< $@
 
 
@@ -203,7 +223,7 @@ $(converted_video_sounds): $(builddir)/%.$(msu1audio): %.$(sound) | $(builddirs)
 	$(msu1audioconverter) -infile $< -outfile $@
 
 #convert wav files to brr sample format
-$(converted_sounds): $(builddir)/%.$(spcsound): %.$(sound) | $(builddirs)
+$(converted_sounds): $(builddir)/%.$(spcsound): %.$(sound) $(sound_converter) | $(builddirs)
 	$(sound_converter) $($(filter sfx_%, $(subst .,$(space), $@))_flags) $< $@
 
 #convert msu1 video graphic files. conversion flags are determined by special string inside filename ".gfx_%." (e.g. fixed8x8.gfx_font.png) and fetched from corresponding variable name ($(gfx_font_flags) in this case)
@@ -240,8 +260,5 @@ clean:
 	find . -type f -name '*.pyc' -delete 2>/dev/null || true
 	@echo "Build artifacts cleaned"
 
+# The bundled assembler binaries are source inputs.
 clean-all: clean
-	@echo "Cleaning WLA-DX build artifacts..."
-	cd tools/wla-dx-9.5-svn && make clean 2>/dev/null || true
-	cd tools/wla-dx-9.5-svn/wlalink && make clean 2>/dev/null || true
-	@echo "All artifacts cleaned (including WLA-DX)"

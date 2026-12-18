@@ -1,229 +1,81 @@
-/**
-* Directional prompt that can be configured for any input direction or action.
-* Handles left/right/up/down arrows and A-button (sword/action) with the
-* appropriate sprite indicator. Direction mask is passed at runtime.
-*/
+; Direction and sword decisions. Hidden events keep their original masks
+; and branch priorities but never draw a cue or play the prompt sound.
 .include "src/object/event/Event.direction_generic.h"
-.include "src/object/sprite/down_arrow.h"
-.include "src/object/sprite/up_arrow.h"
-
 .section "Event.direction_generic"
-
-; expected direction mask is passed as OBJECT.CALL.ARG.5
-; optional immediate-branch flag is passed as OBJECT.CALL.ARG.6 (non-zero)
 
   METHOD init
   rep #$31
-
   jsr Event.template.initCommon
-
-  lda #oopCreateNoPtr
-  sta this.sprite+2
-
   lda OBJECT.CALL.ARG.5,s
-  sta this.direction
-
-  lda #(JOY_DIR_LEFT | JOY_DIR_RIGHT)
-  eor this.direction
-  sta this.wrongMask
-
-  ; Build input mask: action events accept all face buttons (A/B/X/Y)
-  lda this.direction
+  sta.b this.direction
   cmp #JOY_BUTTON_A
-  bne _not_action_mask
+  bne +
     lda #(JOY_BUTTON_A | JOY_BUTTON_B | JOY_BUTTON_X | JOY_BUTTON_Y)
-_not_action_mask:
-  sta this.inputMask
-
++ sta.b this.inputMask
   lda OBJECT.CALL.ARG.6,s
-  and #$0001
-  sta this.branchImmediate
-  stz this.hasTriggered
-
-  ; Check hide-arrow flag (bit 1 of arg1 = death-trap direction)
-  lda OBJECT.CALL.ARG.6,s
-  and #$0002
-  beq _createArrows
-  jmp ++++              ; skip arrow creation, go to audio
-_createArrows:
-
-  ;choose assets and positioning based on direction mask
-  lda this.direction
-  bne _direction_hasDir
-    jmp ++++                  ;skip arrow creation if direction=0 (attract mode)
-_direction_hasDir:
-  cmp #JOY_BUTTON_A
-  bne _not_action
-    ;action/sword — show sword icon centered on screen
-    NEW Sword_icon.CLS.PTR this.sprite 120 300
-    lda #120
-    sta this.scoreX
-    lda #80
-    sta this.scoreY
-    lda event.endFrame
-    CALL Sword_icon.reset.MTD this.sprite 120 300
-    jmp ++++
-_not_action:
-  cmp #JOY_DIR_LEFT
-  beq +
-  cmp #JOY_DIR_DOWN
-  bne _notDown
-    jmp ++
-_notDown:
-  cmp #JOY_DIR_UP
-  bne _skip_up_check
-    jmp +++
-_skip_up_check:
-        NEW Right_arrow.CLS.PTR this.sprite 160 300
-        lda #160
-        sta this.scoreX
-        lda #80
-        sta this.scoreY
-        lda event.endFrame
-        CALL Right_arrow.reset.MTD this.sprite 160 300
-        jmp ++++
-  ;left arrow assets
-+ NEW Left_arrow.CLS.PTR this.sprite 60 300
-  lda #60
-  sta this.scoreX
-  lda #80
-  sta this.scoreY
-  lda event.endFrame
-  CALL Left_arrow.reset.MTD this.sprite 60 300
-  jmp ++++
-
-  ;down arrow assets
-++ NEW Down_arrow.CLS.PTR this.sprite 110 300
-  lda #110
-  sta this.scoreX
-  lda #156
-  sta this.scoreY
-  lda event.endFrame
-  CALL Down_arrow.reset.MTD this.sprite 110 300
-  jmp ++++
-
-  ;up arrow assets
-+++ NEW Up_arrow.CLS.PTR this.sprite 110 300
-  lda #110
-  sta this.scoreX
-  lda #36
-  sta this.scoreY
-  lda event.endFrame
-  CALL Up_arrow.reset.MTD this.sprite 110 300
-
-++++
-  NEW Spc.CLS.PTR this.audio
-  rts
+  and #2
+  sta.b this.hidden
+  lda.b this.direction
+  bne +
+    ; The attract movie uses a zero mask to exit on any button.
+    jsr moveHud.stop
+    rts
++ lda.b this.hidden
+  bne +
+    NEW Spc.CLS.PTR this.audio
++ rts
 
   METHOD play
   rep #$31
-
-  jsr Event.template.waitTimeline
-  bcs _in_timeline
-    ; Hide arrow sprite when event window expires (prevents stale arrows
-    ; from sequential direction windows within the same chapter)
-    lda event.age
-    beq _play_done              ; never activated, nothing to hide
-    lda this.sprite+2
-    cmp #oopCreateNoPtr
-    beq _play_done              ; no sprite or already hidden
-      lda #0
-      CALL Right_arrow.reset.MTD this.sprite 0 300
-      lda #oopCreateNoPtr
-      sta this.sprite+2          ; prevent repeated hide calls
-_play_done:
+  lda.w moveHud.paused
+  beq +
     rts
-_in_timeline:
-
-  ; First active frame: show sprite + play sound
-  lda event.age
-  cmp #1
-  bne _past_first_frame
-    lda this.sprite+2
-    cmp #oopCreateNoPtr
-    beq _no_show
-      pei (this.scoreY)
-      pei (this.scoreX)
-      lda event.endFrame
-      ldx #this.sprite
-      ldy #Right_arrow.reset.MTD
-      jsr core.object.call
-      pla
-      pla
-      lda.w #SAMPLE.0.TURN
-      CALL Spc.SpcPlaySoundEffect.MTD this.audio
-_no_show:
-_past_first_frame:
-
-  ;attract mode: direction=0 means check START button
-  lda this.direction
-  bne _direction_normalCheck
-    ldx #INPUT.DEVICE.ID.0
-    jsr core.input.get.trigger
-    and.w #$FFF0
-    beq _direction_done
-      ;any button pressed in attract mode: trigger result (no score)
-      jsr abstract.Event.triggerResult
-      sep #$20
-      lda #1
-      sta this.hasTriggered
-      rep #$20
-      rts
-
-_direction_normalCheck:
-  ;check if player pressed the expected direction
++ jsr Event.template.waitTimeline
+  bcs +
+    rts
++ lda.b this.direction
+  bne _decision
   ldx #INPUT.DEVICE.ID.0
   jsr core.input.get.trigger
-  and this.inputMask
-  bne _direction_correctPress
-  jmp _direction_done
-_direction_correctPress:
-      lda this.hasTriggered
-      and #$00FF                ;hasTriggered is db, mask off stale high byte
-      bne _direction_done
+  and #$fff0
+  beq +
+    jsr abstract.Event.triggerResult
++ rts
 
-      jsr core.input.get.trigger
-      and this.inputMask
-      beq _score_default
-        lda event.age
-        cmp #EVENT.BONUS.EXTRA.TIMEOUT
-        bcs _score_default
-          lda #PLAYER.BONUS.EXTRA
-          bra _spawn_score
-_score_default:
-      lda #PLAYER.BONUS.DEFAULT
-_spawn_score:
-        NEW Sprite.score.CLS.PTR oopCreateNoPtr this.scoreX this.scoreY
-
-        ; Hide sprite (visual feedback that input was accepted)
-        ; Don't kill — singletons must stay alive to avoid slot doubling
-        lda this.sprite+2
-        cmp #oopCreateNoPtr
-        beq _no_hide_sprite
-          lda #0
-          CALL Right_arrow.reset.MTD this.sprite 0 300
-_no_hide_sprite:
-
-        ; Trigger immediately — chapter transition kills all events
-        jsr abstract.Event.triggerResult
-        sep #$20
-        lda #1
-        sta this.hasTriggered
-        rep #$20
-        rts
-
-_direction_done:
+_decision:
+  lda.b this.hidden
+  bne _input
+    lda.b this.direction
+    ldx.b event.startFrame
+    ldy.b event.endFrame
+    jsr moveHud.show
+    lda.b event.age
+    cmp #1
+    bne _input
+      lda.w #SAMPLE.0.TURN
+      CALL Spc.SpcPlaySoundEffect.MTD this.audio
+_input:
+  ldx #INPUT.DEVICE.ID.0
+  jsr core.input.get.trigger
+  and.b this.inputMask
+  beq _done
+  ; Award points directly. Sprite.score used to add them while creating
+  ; a temporary score animation over the picture.
+  NEW Player.CLS.PTR event.player
+  lda.b event.age
+  cmp #EVENT.BONUS.EXTRA.TIMEOUT
+  lda #PLAYER.BONUS.DEFAULT
+  bcs +
+    lda #PLAYER.BONUS.EXTRA
++ CALL Player.addToScore.MTD event.player
+  lda.b this.hidden
+  bne +
+    jsr moveHud.good
++ jsr abstract.Event.triggerResult
+_done:
   rts
 
   METHOD kill
-  rep #$31
-  ; Hide sprite singleton before dying (move offscreen so it doesn't linger)
-  lda this.sprite+2
-  cmp #oopCreateNoPtr
-  beq _kill_noSprite
-    lda #0
-    CALL Right_arrow.reset.MTD this.sprite 0 300
-_kill_noSprite:
   jmp Event.template.kill
 
   CLASS Event.direction_generic
