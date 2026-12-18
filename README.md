@@ -4,7 +4,9 @@
 
 This is a faithful recreation of the 1983 arcade classic — the legendary laserdisc adventure, now on your SNES, complete with authentic packaging and documentation that would feel right at home on a store shelf in 1993.
 
-## Updating the ROM
+## Download the ROM
+
+[**Download SuperDragonsLairArcade.sfc**](https://github.com/astrobleem/SNES-SuperDragonsLairArcade/releases/download/rom-v0.3/SuperDragonsLairArcade.sfc) · [Release notes](https://github.com/astrobleem/SNES-SuperDragonsLairArcade/releases/tag/rom-v0.3)
 
 Replace `SuperDragonsLairArcade.sfc` in your existing game folder. Keep the same MSU file, PCM tracks and saves. The move display is drawn by the ROM, so there is no video conversion step.
 
